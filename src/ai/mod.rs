@@ -278,7 +278,7 @@ pub fn spawn_civilians(commands: &mut Commands, meshes: &mut Assets<Mesh>, mater
             ..default()
         })
     });
-    let mut glow = |c: LinearRgba| materials.add(StandardMaterial { emissive_exposure_weight: 1.0, emissive: c * 1800.0, ..default() });
+    let mut glow = |c: LinearRgba| materials.add(StandardMaterial { emissive_exposure_weight: 1.0, emissive: c * 5400.0, ..default() });
     let head = glow(LinearRgba::rgb(1.0, 0.9, 0.7));
     let tail = glow(LinearRgba::rgb(1.0, 0.03, 0.01));
     for i in 0..220i32 {
@@ -335,7 +335,7 @@ pub fn spawn_escorts(commands: &mut Commands, assets: &AssetServer, meshes: &mut
     let body = meshes.add(Cuboid::new(1.9, 0.9, 4.0));
     let tail = meshes.add(Cuboid::new(1.7, 0.2, 0.12));
     let paint = materials.add(StandardMaterial { base_color: Color::srgb(0.2, 0.22, 0.26), metallic: 0.7, perceptual_roughness: 0.2, ..default() });
-    let red = materials.add(StandardMaterial { emissive_exposure_weight: 1.0, emissive: LinearRgba::rgb(1.0, 0.03, 0.01) * 1500.0, ..default() });
+    let red = materials.add(StandardMaterial { emissive_exposure_weight: 1.0, emissive: LinearRgba::rgb(1.0, 0.03, 0.01) * 4500.0, ..default() });
     for i in 0..40usize {
         let rail = Rail::new(STREET_ROUTE + i % 4, 30.0 + (i / 4) as f32 * 24.0, 11.0);
         commands
@@ -350,7 +350,7 @@ pub fn spawn_escorts(commands: &mut Commands, assets: &AssetServer, meshes: &mut
         perceptual_roughness: 0.3,
         ..default()
     });
-    let blue = materials.add(StandardMaterial { emissive_exposure_weight: 1.0, emissive: LinearRgba::rgb(0.05, 0.3, 1.0) * 3000.0, ..default() });
+    let blue = materials.add(StandardMaterial { emissive_exposure_weight: 1.0, emissive: LinearRgba::rgb(0.05, 0.3, 1.0) * 9000.0, ..default() });
     for i in 0..12 {
         commands
             .spawn((

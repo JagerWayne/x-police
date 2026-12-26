@@ -1,6 +1,8 @@
 //! HDR camera, post effects, planar reflection, custom materials and graphics settings.
 
 pub mod textures;
+pub(crate) mod ibl;
+mod instancing;
 mod weather;
 
 use weather::{HAZE_DENSITY, Weather};
@@ -8,11 +10,11 @@ use weather::{HAZE_DENSITY, Weather};
 use bevy::{
     anti_alias::fxaa::Fxaa,
     camera::{Exposure, Hdr, RenderTarget, visibility::RenderLayers},
-    core_pipeline::tonemapping::Tonemapping,
+    core_pipeline::{prepass::{DepthPrepass, NormalPrepass}, tonemapping::Tonemapping},
     gltf::GltfMaterialName,
-    light::{FogVolume, VolumetricFog, VolumetricLight},
+    light::{DirectionalLightShadowMap, FogVolume, VolumetricFog, VolumetricLight},
     math::reflection_matrix,
-    pbr::{ExtendedMaterial, MaterialExtension},
+    pbr::{ExtendedMaterial, MaterialExtension, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel},
     post_process::{
         bloom::Bloom,
         effect_stack::{ChromaticAberration, Vignette},
@@ -20,7 +22,7 @@ use bevy::{
     prelude::*,
     render::{
         render_resource::{AsBindGroup, TextureFormat},
-        view::Msaa,
+        view::{ColorGrading, DebandDither, Msaa},
     },
     shader::ShaderRef,
     ui_render::prelude::{MaterialNode, UiMaterial, UiMaterialPlugin},
@@ -39,6 +41,10 @@ pub struct GraphicsSettings {
     pub bloom: f32,
     pub fog: f32,
     pub exposure_ev: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub shadows: bool,
+    pub ssao: bool,
     pub reflections: bool,
     pub volumetrics: bool,
     pub vignette: bool,
@@ -51,6 +57,10 @@ impl Default for GraphicsSettings {
             bloom: 0.09,
             fog: 0.007,
             exposure_ev: 9.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            shadows: false,
+            ssao: false,
             reflections: true,
             volumetrics: true,
             vignette: true,
@@ -78,6 +88,57 @@ pub struct WetExtension {
 impl MaterialExtension for WetExtension {
     fn fragment_shader() -> ShaderRef {
         "shaders/wet_road.wesl".into()
+    }
+}
+
+/// Building facades: the shared tinted facade with lit windows that switch on their own slots.
+pub type FacadeMaterial = ExtendedMaterial<StandardMaterial, WindowLights>;
+
+// No data of its own: the shader reads the global clock. Declared bindless because a
+// non-bindless extension turns bindless off for the whole facade material and costs ~15 fps.
+#[derive(Asset, AsBindGroup, TypePath, Debug, Clone, Default)]
+#[data(50, Vec4, binding_array(101))]
+#[bindless(index_table(range(50..51), binding(100)))]
+pub struct WindowLights {}
+
+impl From<&WindowLights> for Vec4 {
+    fn from(_: &WindowLights) -> Self {
+        Vec4::ZERO
+    }
+}
+
+impl MaterialExtension for WindowLights {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/windows.wesl".into()
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    /// Rust mirror of `window_hash` in assets/shaders/windows.wesl.
+    fn window_hash(a: u32, b: u32, c: u32) -> f32 {
+        let mut h = a.wrapping_mul(374_761_393) ^ b.wrapping_mul(668_265_263) ^ c.wrapping_mul(2_246_822_519);
+        h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+        ((h ^ (h >> 16)) & 0xffff) as f32 / 65535.0
+    }
+
+    /// Seconds between one window's on/off rolls: 60 to 240, from the window's id.
+    fn window_period(id: u32) -> f32 {
+        60.0 + 180.0 * window_hash(id, 11, 0)
+    }
+
+    #[test]
+    fn window_periods_stay_between_one_and_four_minutes() {
+        let mut lowest = f32::MAX;
+        let mut highest = f32::MIN;
+        for id in 0..20_000u32 {
+            let period = window_period(id);
+            lowest = lowest.min(period);
+            highest = highest.max(period);
+            assert!((60.0..=240.0).contains(&period), "id {id} period {period}");
+        }
+        // The hash spreads windows across the whole range, not a narrow band.
+        assert!(lowest < 65.0 && highest > 235.0, "range {lowest}..{highest}");
     }
 }
 
@@ -120,13 +181,17 @@ pub struct RendererPlugin;
 impl Plugin for RendererPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins((
+            ibl::IblPlugin,
+            instancing::InstancingPlugin,
             MaterialPlugin::<WetMaterial>::default(),
             MaterialPlugin::<DomeMaterial>::default(),
+            MaterialPlugin::<FacadeMaterial>::default(),
             UiMaterialPlugin::<RainMaterial>::default(),
         ))
         .init_resource::<GraphicsSettings>()
         .init_resource::<Weather>()
         .insert_resource(ClearColor(Color::srgb(0.34, 0.41, 0.48)))
+        .insert_resource(DirectionalLightShadowMap { size: 2048 })
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.55, 0.66, 0.78),
             brightness: 2300.0,
@@ -160,7 +225,12 @@ fn haze() -> DistanceFog {
 }
 
 fn main_fog() -> VolumetricFog {
-    VolumetricFog { ambient_intensity: 0.08, step_count: 48, ..default() }
+    VolumetricFog { ambient_intensity: 0.08, step_count: 48, jitter: 0.5, ..default() }
+}
+
+/// Ambient-only occlusion; the radius is in metres of view space, so the city needs more than the default.
+fn ssao() -> ScreenSpaceAmbientOcclusion {
+    ScreenSpaceAmbientOcclusion { quality_level: ScreenSpaceAmbientOcclusionQualityLevel::Medium, radius: 2.0, ..default() }
 }
 
 fn setup_cameras(
@@ -194,6 +264,7 @@ fn setup_cameras(
         (
             Vignette { intensity: 0.75, radius: 0.8, smoothness: 3.0, ..default() },
             ChromaticAberration { intensity: 0.0, ..default() },
+            ColorGrading::default(),
         ),
         main_fog(),
         haze(),
@@ -209,7 +280,9 @@ fn setup_cameras(
         projection(),
         Hdr,
         Msaa::Off,
+        // Camera3d defaults to dither; the mirror has no tonemapping, so dither would be ignored.
         Tonemapping::None,
+        DebandDither::Disabled,
         haze(),
         Exposure { ev100: settings.exposure_ev },
         Transform::default(),
@@ -280,23 +353,40 @@ fn resize_reflection(
 fn apply_settings(
     settings: Res<GraphicsSettings>,
     mut commands: Commands,
-    camera: Single<(Entity, &mut Bloom, &mut Exposure, &mut Vignette), With<MainCamera>>,
+    camera: Single<(Entity, &mut Bloom, &mut Exposure, &mut Vignette, &mut ColorGrading), With<MainCamera>>,
     mut mirror: Single<&mut Exposure, (With<MirrorCamera>, Without<MainCamera>)>,
-    lights: Query<(), With<VolumetricLight>>,
+    mut suns: Query<(Entity, &mut DirectionalLight)>,
 ) {
-    if !settings.is_changed() || lights.is_empty() {
+    if !settings.is_changed() {
         return;
     }
-    let (entity, mut bloom, mut exposure, mut vignette) = camera.into_inner();
+    let (entity, mut bloom, mut exposure, mut vignette, mut grading) = camera.into_inner();
     bloom.intensity = settings.bloom;
     exposure.ev100 = settings.exposure_ev;
     mirror.ev100 = settings.exposure_ev;
     vignette.intensity = if settings.vignette { 0.75 } else { 0.0 };
+    grading.midtones.contrast = settings.contrast;
+    grading.global.post_saturation = settings.saturation;
+    // SSAO needs its prepasses; removing all three stops them being drawn.
+    if settings.ssao {
+        commands.entity(entity).insert(ssao());
+    } else {
+        commands.entity(entity).remove::<(ScreenSpaceAmbientOcclusion, DepthPrepass, NormalPrepass)>();
+    }
     // Fog density is written every frame by weather::apply_fog.
     if settings.volumetrics {
         commands.entity(entity).insert(main_fog());
     } else {
         commands.entity(entity).remove::<VolumetricFog>();
+    }
+    // Volumetric sun light needs a shadow map, so it follows both toggles.
+    for (sun, mut light) in &mut suns {
+        light.shadow_maps_enabled = settings.shadows;
+        if settings.shadows && settings.volumetrics {
+            commands.entity(sun).insert(VolumetricLight);
+        } else {
+            commands.entity(sun).remove::<VolumetricLight>();
+        }
     }
 }
 
@@ -364,7 +454,7 @@ fn aberration(playing: bool, low: bool, since_hit: f32) -> f32 {
 struct Strobes(Vec<(Handle<StandardMaterial>, LinearRgba, bool)>);
 
 /// Blender's emission strengths are far below what an exposed HDR camera shows.
-const MODEL_GLOW: f32 = 150.0;
+const MODEL_GLOW: f32 = 450.0;
 
 fn boost_model_glow(
     added: Query<(&GltfMaterialName, &MeshMaterial3d<StandardMaterial>), Added<GltfMaterialName>>,

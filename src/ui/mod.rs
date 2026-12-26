@@ -1096,11 +1096,15 @@ fn sensor_beam(
     }
 }
 
+/// Rows in the F1 graphics panel; keep in step with `settings_overlay`'s `rows`.
+const GRAPHICS_ROWS: usize = 13;
+
 fn settings_overlay(
     keys: Res<ButtonInput<KeyCode>>,
     pads: Query<&Gamepad>,
     mut overlay: ResMut<Overlay>,
     mut settings: ResMut<GraphicsSettings>,
+    mut ibl: ResMut<renderer::ibl::IblSettings>,
     mut label: Query<(&Label, &mut Text, &mut BackgroundColor)>,
 ) {
     let pad = |b| pads.iter().any(|p| p.just_pressed(b));
@@ -1109,10 +1113,10 @@ fn settings_overlay(
     }
     if overlay.open {
         if keys.just_pressed(KeyCode::ArrowDown) || pad(GamepadButton::DPadDown) {
-            overlay.row = (overlay.row + 1) % 7;
+            overlay.row = (overlay.row + 1) % GRAPHICS_ROWS;
         }
         if keys.just_pressed(KeyCode::ArrowUp) || pad(GamepadButton::DPadUp) {
-            overlay.row = (overlay.row + 6) % 7;
+            overlay.row = (overlay.row + GRAPHICS_ROWS - 1) % GRAPHICS_ROWS;
         }
         let right = keys.just_pressed(KeyCode::ArrowRight) || pad(GamepadButton::DPadRight);
         let left = keys.just_pressed(KeyCode::ArrowLeft) || pad(GamepadButton::DPadLeft);
@@ -1122,9 +1126,15 @@ fn settings_overlay(
                 0 => settings.bloom = (settings.bloom + step * 0.02).clamp(0.0, 0.6),
                 1 => settings.fog = (settings.fog + step * 0.003).clamp(0.0, 0.06),
                 2 => settings.exposure_ev = (settings.exposure_ev - step * 0.25).clamp(7.0, 12.0),
-                3 => settings.reflections = right,
-                4 => settings.volumetrics = right,
-                5 => settings.vignette = right,
+                3 => settings.contrast = (settings.contrast + step * 0.05).clamp(0.5, 1.5),
+                4 => settings.saturation = (settings.saturation + step * 0.05).clamp(0.5, 1.5),
+                5 => settings.shadows = right,
+                6 => settings.ssao = right,
+                7 => ibl.enabled = right,
+                8 => ibl.intensity = (ibl.intensity + step * 100.0).clamp(0.0, 1500.0),
+                9 => settings.reflections = right,
+                10 => settings.volumetrics = right,
+                11 => settings.vignette = right,
                 _ => settings.rain = right,
             }
         }
@@ -1134,11 +1144,18 @@ fn settings_overlay(
         format!("Bloom       {}", bar(settings.bloom / 0.6)),
         format!("Fog density {}", bar(settings.fog / 0.06)),
         format!("Exposure    {}", bar((12.0 - settings.exposure_ev) / 5.0)),
+        format!("Contrast    {}", bar((settings.contrast - 0.5) / 1.0)),
+        format!("Saturation  {}", bar((settings.saturation - 0.5) / 1.0)),
+        format!("Shadows     {}", on(settings.shadows)),
+        format!("SSAO        {}", on(settings.ssao)),
+        format!("IBL         {}", on(ibl.enabled)),
+        format!("IBL level   {}", bar(ibl.intensity / 1500.0)),
         format!("Reflections {}", on(settings.reflections)),
         format!("Volumetrics {}", on(settings.volumetrics)),
         format!("Vignette    {}", on(settings.vignette)),
         format!("Rain        {}", on(settings.rain)),
     ];
+    debug_assert_eq!(rows.len(), GRAPHICS_ROWS);
     let body = if overlay.open {
         let lines: Vec<_> = rows
             .iter()

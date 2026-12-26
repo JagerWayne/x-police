@@ -42,7 +42,8 @@ impl Plugin for SmokePlugin {
                 fake_input.after(Flight::Input).before(Flight::Simulate).run_if(|s: Res<Smoke>| s.active),
             )
             // After input collection, so the scripted key press is seen this frame.
-            .add_systems(PreUpdate, tour.after(bevy::input::InputSystems).run_if(|s: Res<Smoke>| s.active));
+            .add_systems(PreUpdate, tour.after(bevy::input::InputSystems).run_if(|s: Res<Smoke>| s.active))
+            .add_systems(PreUpdate, drills.after(bevy::input::InputSystems).run_if(|s: Res<Smoke>| s.active));
     }
 }
 
@@ -186,7 +187,7 @@ fn tour(
     {
         hits.write(PlayerHit { from: ship.translation + *ship.right() * 40.0 });
     }
-    if at(62.0) {
+    if at(68.0) {
         exit.write(AppExit::Success);
     }
 }
@@ -197,12 +198,38 @@ fn fake_input(
     mut arsenal: ResMut<Arsenal>,
     mut ship: Query<&mut Player>,
     targets: Query<(Entity, &Target)>,
+    mission: Res<crate::mission::Mission>,
+    trucks: Query<(&Transform, &Target)>,
+    eye: Query<&Transform, With<Player>>,
     mut released: Local<bool>,
+    mut scan_log: Local<f32>,
 ) {
     let now = smoke.since;
+    // Aim the nose at the nearest unscanned marked truck, so the scan has a truck to take.
+    if (13.9..18.2).contains(&now)
+        && let Ok(eye) = eye.single()
+        && let Some((truck, _)) = trucks
+            .iter()
+            .filter(|(_, t)| t.kind == Kind::Truck && !t.scanned)
+            .map(|(tr, t)| (tr.translation, t))
+            .min_by(|a, b| a.0.distance(eye.translation).total_cmp(&b.0.distance(eye.translation)))
+            .map(|(p, t)| (p, t))
+    {
+        let d = truck - eye.translation;
+        for mut player in &mut ship {
+            player.yaw = (-d.x).atan2(-d.z);
+            player.pitch = d.y.atan2(d.xz().length());
+        }
+    }
+    // Scan check: what the reticle is on, and whether the scan completes.
+    if (13.9..18.2).contains(&now) && now >= *scan_log {
+        *scan_log = now + 0.5;
+        let focus = arsenal.focus.and_then(|e| targets.get(e).ok()).map(|(_, t)| format!("{:?} scanned={}", t.kind, t.scanned));
+        info!("smoke scan t={now:.1} focus={focus:?} scanning={:?} progress={:.2} trucks_scanned={}", arsenal.scanning.is_some(), arsenal.scan, mission.facts.trucks_scanned);
+    }
     for mut player in &mut ship {
         // Invulnerable, except for the stretch that checks the defeat screen.
-        player.hull = if (44.0..47.0).contains(&now) { 0.0 } else if (56.0..58.5).contains(&now) { 20.0 } else { 100.0 };
+        player.hull = if (44.0..47.0).contains(&now) { 0.0 } else if (56.0..58.5).contains(&now) || (66.0..67.6).contains(&now) { 20.0 } else { 100.0 };
     }
     controls.look = Vec2::ZERO;
     controls.thrust = match now {
@@ -212,7 +239,7 @@ fn fake_input(
     };
     controls.scan = (14.0..18.0).contains(&now);
     controls.fire = (19.0..26.0).contains(&now) || (28.0..28.2).contains(&now) || (58.0..58.2).contains(&now);
-    if (50.5..62.0).contains(&now) {
+    if (50.5..68.0).contains(&now) {
         arsenal.heat = arsenal.heat.max(0.9);
     }
     if (57.5..59.5).contains(&now) {
@@ -287,5 +314,84 @@ fn soak_run(
     }
     if smoke.soak && now >= 200.0 {
         exit.write(AppExit::Success);
+    }
+}
+
+/// Item 5 checks, run in the scripted tour only: a tank chain, traffic panic and the
+/// low-hull distortion. Each step logs its evidence.
+#[allow(clippy::too_many_arguments)]
+fn drills(
+    mut commands: Commands,
+    time: Res<Time<Real>>,
+    smoke: Res<Smoke>,
+    assets: Res<AssetServer>,
+    mut tanks: Query<(Entity, &Transform, &mut Target), With<crate::combat::volatile::Volatile>>,
+    raiders: Query<(&Transform, &Target), (With<ai::Raider>, Without<crate::combat::volatile::Volatile>)>,
+    civilians: Query<(&Transform, &Target, &ai::Rail), (Without<Player>, Without<crate::combat::volatile::Volatile>)>,
+    ship: Query<(&Transform, &Player)>,
+    mut booms: MessageWriter<Boom>,
+    mut hits: MessageWriter<PlayerHit>,
+    mut tank_at: Local<Option<Vec3>>,
+    mut last: Local<f32>,
+) {
+    let now = time.elapsed_secs();
+    let before = *last;
+    *last = now;
+    let at = |moment: f32| crossed(now, before, moment);
+    let Ok((ship_tf, _)) = ship.single() else { return };
+    if at(60.0) {
+        let tanks_alive = tanks.iter().count();
+        // Tank next to a raider: a raider spawned 6 m off a fuel tank.
+        if let Some((_, tf, _)) = tanks.iter().next() {
+            let spot = tf.translation;
+            *tank_at = Some(spot);
+            ai::spawn_raider(&mut commands, &assets, spot + Vec3::X * 6.0, 0, false);
+            info!("drill chain: {tanks_alive} volatiles, raider placed 6 m from a tank at {spot:.1?}");
+        } else {
+            info!("drill chain: no volatile tank in this mission");
+        }
+    }
+    if at(60.15) {
+        if let Some(spot) = *tank_at {
+            let near = |tr: &Transform| tr.translation.distance(spot) < 12.0;
+            let hp: Vec<String> = raiders.iter().filter(|(tr, _)| near(tr)).map(|(_, t)| format!("{:.0}", t.hp)).collect();
+            info!("drill chain before: raiders near tank hp [{}]", hp.join(" "));
+            // Kill the tank through normal damage, the same path a shot takes.
+            if let Some((entity, _, mut target)) = tanks.iter_mut().min_by(|a, b| a.1.translation.distance(spot).total_cmp(&b.1.translation.distance(spot))) {
+                let dies = target.damage(1.0e4);
+                commands.entity(entity).insert(crate::combat::fx::Dying);
+                info!("drill chain: tank destroyed={dies}");
+            }
+        }
+    }
+    if at(60.5) || at(60.9) || at(61.3) {
+        if let Some(spot) = *tank_at {
+            let near = |tr: &Transform| tr.translation.distance(spot) < 12.0;
+            let hp: Vec<String> = raiders.iter().filter(|(tr, _)| near(tr)).map(|(_, t)| format!("{:.0}", t.hp)).collect();
+            let tanks_alive = tanks.iter().count();
+            info!("drill chain after: raiders near tank hp [{}], volatiles alive {tanks_alive}", hp.join(" "));
+        }
+    }
+    // Panic: a blast beside traffic. Count panicking civilians before and after.
+    if at(64.0) {
+        let panicking = civilians.iter().filter(|(_, _, r)| r.panic > 0.0).count();
+        let nearest = civilians.iter().min_by(|a, b| a.0.translation.distance(ship_tf.translation).total_cmp(&b.0.translation.distance(ship_tf.translation)));
+        if let Some((tf, _, _)) = nearest {
+            let blast_at = tf.translation + Vec3::Y * 1.0 + Vec3::X * 6.0;
+            booms.write(Boom::blast(blast_at, 4.0));
+            info!("drill panic: blast 6 m from traffic at {:.1?}; panicking before {panicking}", blast_at);
+        }
+    }
+    if at(65.0) {
+        let panicking = civilians.iter().filter(|(_, _, r)| r.panic > 0.0).count();
+        info!("drill panic after 1 s: panicking {panicking} of {} civilians", civilians.iter().filter(|(_, t, _)| t.kind == Kind::Civilian).count());
+    }
+    // Distortion: hull is 20 (under 30) from 66 s; shoot the chromatic fringe 50 ms after a hit.
+    if at(66.5) {
+        hits.write(PlayerHit { from: ship_tf.translation + *ship_tf.right() * 40.0 });
+        info!("drill distortion: hit written at hull 20");
+    }
+    if at(66.55) {
+        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(format!("{}/21_distortion_50ms.png", smoke.folder)));
     }
 }

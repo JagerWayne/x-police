@@ -296,6 +296,8 @@ fn sensors(
             .then_some(match target.kind {
                 Kind::Civilian | Kind::Prop => off + 1.0,
                 Kind::Police => off + 0.5,
+                // Unscanned marked trucks outrank everything else in the cone.
+                Kind::Truck if !target.scanned => off - 1.0,
                 _ => off,
             })
     };
@@ -307,11 +309,13 @@ fn sensors(
     arsenal.focus = focus;
 
     // A scan stays on its contact for as long as that contact stays sighted.
-    let held = arsenal
-        .scanning
-        .filter(|e| targets.get(*e).is_ok_and(|(_, transform, target)| sighted(transform, target).is_some()));
+    let held = arsenal.scanning.filter(|e| {
+        targets.get(*e).is_ok_and(|(_, transform, target)| !target.scanned && sighted(transform, target).is_some())
+    });
+    // A marked truck in the cone takes the scan from a civilian or police contact.
+    let truck = focus.filter(|e| targets.get(*e).is_ok_and(|(_, _, t)| t.kind == Kind::Truck && !t.scanned));
     // Fuel tanks and hazard cars are never the scan objective.
-    let scan = held.or(focus).filter(|e| !volatile.contains(*e));
+    let scan = truck.or(held).or(focus).filter(|e| !volatile.contains(*e));
     if controls.scan && let Some(entity) = scan {
         if arsenal.scanning != Some(entity) {
             arsenal.scanning = Some(entity);
@@ -473,7 +477,7 @@ pub fn projectiles(
         if shot.trail {
             shot.smoke -= dt;
             if shot.smoke <= 0.0 {
-                shot.smoke = 0.025;
+                shot.smoke = 0.06;
                 booms.write(Boom::smoke(transform.translation));
             }
         }

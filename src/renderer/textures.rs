@@ -154,9 +154,9 @@ fn slab_edge(v: f32) -> bool {
     (v * 8.0).fract() < 0.12
 }
 
-/// A facade tile of concrete, glass and frames. `tint` colours the lit windows and
-/// `lit` is the share of windows with a light on.
-pub fn facade(images: &mut Assets<Image>, tint: [f32; 3], lit: f32, seed: u32) -> StandardMaterial {
+/// A facade tile of concrete, glass and frames. `wall` tints the concrete (muted, around 1.0),
+/// `tint` colours the lit windows and `lit` is the share of windows with a light on.
+pub fn facade(images: &mut Assets<Image>, wall: [f32; 3], tint: [f32; 3], lit: f32, seed: u32) -> StandardMaterial {
     let color = image(images, true, |u, v| {
         let g = match window_part(u, v) {
             Part::Glass => {
@@ -167,7 +167,7 @@ pub fn facade(images: &mut Assets<Image>, tint: [f32; 3], lit: f32, seed: u32) -
             Part::Frame => 0.6,
             Part::Wall => 0.44 + 0.1 * fbm(u, v, 8, seed) + if slab_edge(v) { 0.05 } else { 0.0 },
         };
-        [g * 0.96, g, g * 1.05, 1.0]
+        [g * wall[0], g * wall[1], g * wall[2], 1.0]
     });
     let emissive = image(images, true, move |u, v| {
         let (cx, cy) = ((u * 8.0) as i32, (v * 8.0) as i32);

@@ -64,6 +64,7 @@ pub struct FxAssets {
     fire: Vec<Handle<StandardMaterial>>,
     /// Dark to thin smoke. Indexed by `SMOKE_AT`.
     smoke: Vec<Handle<StandardMaterial>>,
+    wisp: Handle<StandardMaterial>,
 }
 
 impl FxAssets {
@@ -212,8 +213,10 @@ fn setup(
         add(smoke_material(Color::srgba(0.50, 0.50, 0.50, 0.10), &puff)),
         add(smoke_material(Color::srgba(0.55, 0.55, 0.55, 0.10), &puff)),
     ];
+    // Rocket and flare trails: a fine, faint wisp, not a grey column.
+    let wisp = add(smoke_material(Color::srgba(0.6, 0.6, 0.62, 0.04), &puff));
     let flash = add(g(LinearRgba::rgb(1.0, 0.95, 0.85), 30000.0, AlphaMode::Add));
-    let shock = add(emissive(LinearRgba::rgb(0.75, 0.85, 1.0), 260.0, Some(ring), AlphaMode::Add));
+    let shock = add(emissive(LinearRgba::rgb(0.75, 0.85, 1.0), 25.0, Some(ring), AlphaMode::Add));
     let spark = add(emissive(LinearRgba::rgb(1.0, 0.6, 0.2), 6000.0, None, AlphaMode::Add));
     let ember = add(emissive(LinearRgba::rgb(1.0, 0.5, 0.15), 3500.0, None, AlphaMode::Opaque));
     let trail = add(emissive(LinearRgba::rgb(1.0, 0.4, 0.1), 5000.0, None, AlphaMode::Add));
@@ -248,6 +251,7 @@ fn setup(
         emp,
         fire,
         smoke,
+        wisp,
     });
 }
 
@@ -301,7 +305,8 @@ fn ring_texel(u: f32, v: f32) -> [f32; 4] {
     let d = p.length();
     let wobble = (fbm(p.x * 4.0, p.y * 4.0, 31) - 0.5) * 0.2;
     let k = (d - 0.82 - wobble) / 0.1;
-    let a = (-k * k).exp();
+    // Fades to nothing before the quad edge, so no square frame shows at the midpoints.
+    let a = (-k * k).exp() * ((1.0 - d) / 0.15).clamp(0.0, 1.0);
     [a, a, a, a]
 }
 
@@ -348,8 +353,8 @@ fn spawn(mut commands: Commands, mut booms: MessageReader<Boom>, assets: Res<FxA
             }
             Boom::Smoke { at } => {
                 // A thin wisp per emission: small, faint and short-lived.
-                let p = Particle { ramp: Ramp::Fixed, ..smoke_puff(&mut r, 0.35, 0.9) };
-                piece(&mut commands, &assets.quad, &assets.smoke[3], at, p);
+                let p = Particle { ramp: Ramp::Fixed, life: 0.45 + 0.2 * r(), ..smoke_puff(&mut r, 0.25, 0.4) };
+                piece(&mut commands, &assets.quad, &assets.wisp, at, p);
             }
             Boom::Emp { at } => piece(&mut commands, &assets.sphere, &assets.emp, at, Particle {
                 life: 0.6,
@@ -391,9 +396,9 @@ fn blast(commands: &mut Commands, a: &FxAssets, r: &mut impl FnMut() -> f32, at:
         ..default()
     });
     piece(commands, &a.quad, &a.shock, at, Particle {
-        life: 0.55,
+        life: 0.4,
         start: size * 0.5,
-        end: size * 7.0,
+        end: size * 4.5,
         roll: r() * TAU,
         shape: Shape::Billboard,
         ..default()

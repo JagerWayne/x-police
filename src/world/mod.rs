@@ -6,13 +6,13 @@ mod geometry;
 
 use bevy::{
     camera::visibility::RenderLayers,
-    light::{NotShadowCaster, VolumetricLight},
+    light::{CascadeShadowConfigBuilder, NotShadowCaster, VolumetricLight},
     mesh::MeshBuilder as _,
     prelude::*,
 };
 
 use crate::renderer::{
-    DomeMaterial, ROAD_LAYER, Reflection, WetExtension, WetMaterial, textures,
+    DomeMaterial, FacadeMaterial, ROAD_LAYER, Reflection, WetExtension, WetMaterial, WindowLights, textures,
 };
 use collision::{Aabb, Capsule, Colliders, DOME_RADIUS};
 use geometry::MeshBuilder;
@@ -218,6 +218,7 @@ fn generate(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut wet: ResMut<Assets<WetMaterial>>,
     mut domes: ResMut<Assets<DomeMaterial>>,
+    mut facade_materials: ResMut<Assets<FacadeMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut colliders: ResMut<Colliders>,
     mut rooftops: ResMut<Rooftops>,
@@ -227,15 +228,24 @@ fn generate(
     // Solid geometry, collected here and handed to `Colliders` at the end.
     let mut solids: Vec<Aabb> = Vec::new();
     let mut capsules: Vec<Capsule> = Vec::new();
+    // Six shared muted facades: concrete, stone, slate, charcoal, weathered and brick. Adjacent
+    // towers pick different ones, so they separate in the fog without a material per building.
     let facades: Vec<_> = [
-        // Warm office light, then cooler and dimmer.
-        ([1.0, 0.7, 0.38], 0.18),
-        ([1.0, 0.62, 0.3], 0.15),
-        ([0.7, 0.85, 1.0], 0.12),
+        ([1.0, 1.0, 1.0], [1.0, 0.7, 0.38], 0.18),
+        ([1.65, 1.35, 0.95], [1.0, 0.62, 0.3], 0.15),
+        ([0.66, 0.75, 0.88], [0.7, 0.85, 1.0], 0.12),
+        ([0.34, 0.34, 0.35], [1.0, 0.7, 0.38], 0.18),
+        ([1.9, 1.8, 1.6], [1.0, 0.62, 0.3], 0.15),
+        ([1.5, 0.8, 0.58], [1.0, 0.7, 0.38], 0.15),
     ]
     .into_iter()
     .enumerate()
-    .map(|(i, (tint, lit))| materials.add(textures::facade(&mut images, tint, lit, 40 + i as u32 * 10)))
+    .map(|(i, (wall, tint, lit))| {
+        facade_materials.add(FacadeMaterial {
+            base: textures::facade(&mut images, wall, tint, lit, 40 + i as u32 * 10),
+            extension: WindowLights::default(),
+        })
+    })
     .collect();
     let concrete = materials.add(StandardMaterial {
         base_color: Color::srgb(0.5, 0.51, 0.53),
@@ -266,9 +276,9 @@ fn generate(
     let glow = |materials: &mut Assets<StandardMaterial>, c: LinearRgba, k: f32| {
         materials.add(StandardMaterial { base_color: Color::BLACK, emissive_exposure_weight: 1.0, emissive: c * k, ..default() })
     };
-    let amber = glow(&mut materials, LinearRgba::rgb(1.0, 0.55, 0.12), 1000.0);
-    let red = glow(&mut materials, LinearRgba::rgb(1.0, 0.03, 0.02), 1200.0);
-    let cyan = glow(&mut materials, LinearRgba::rgb(0.05, 0.8, 1.0), 600.0);
+    let amber = glow(&mut materials, LinearRgba::rgb(1.0, 0.55, 0.12), 3000.0);
+    let red = glow(&mut materials, LinearRgba::rgb(1.0, 0.03, 0.02), 3600.0);
+    let cyan = glow(&mut materials, LinearRgba::rgb(0.05, 0.8, 1.0), 1800.0);
     let neon = [
         LinearRgba::rgb(1.0, 0.05, 0.6),
         LinearRgba::rgb(0.05, 0.85, 1.0),
@@ -353,8 +363,8 @@ fn generate(
                 towers += 1;
                 let facade = &facades[rng.pick(facades.len())];
                 // Trim and wall units are detail: they skip the shadow pass.
+                commands.spawn((Mesh3d(variant.walls.clone()), MeshMaterial3d(facade.clone()), Transform::from_translation(center)));
                 for (mesh, material, shadows) in [
-                    (&variant.walls, facade, true),
                     (&variant.roofs, &roof, true),
                     (&variant.trim, &concrete, false),
                     (&variant.metal, &steel, false),
@@ -695,7 +705,9 @@ fn generate(
         NotShadowCaster,
     ));
     commands.spawn((
-        DirectionalLight { color: Color::srgb(0.55, 0.75, 0.8), illuminance: 700.0, ..default() },
+        DirectionalLight { color: Color::srgb(0.55, 0.75, 0.8), illuminance: 700.0, shadow_maps_enabled: true, ..default() },
+        // Three cascades: the first is tight around the patrol, the last reaches the avenue's far end.
+        CascadeShadowConfigBuilder { num_cascades: 3, first_cascade_far_bound: 30.0, maximum_distance: 260.0, ..default() }.build(),
         Transform::from_xyz(60.0, 100.0, 30.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     // Mast searchlights over the avenue, with a thin faint beam so it reads without a haze near the camera.
