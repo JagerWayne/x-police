@@ -1,0 +1,437 @@
+//! HDR camera, post effects, planar reflection, custom materials and graphics settings.
+
+pub mod textures;
+mod weather;
+
+use weather::{HAZE_DENSITY, Weather};
+
+use bevy::{
+    anti_alias::fxaa::Fxaa,
+    camera::{Exposure, Hdr, RenderTarget, visibility::RenderLayers},
+    core_pipeline::tonemapping::Tonemapping,
+    gltf::GltfMaterialName,
+    light::{FogVolume, VolumetricFog, VolumetricLight},
+    math::reflection_matrix,
+    pbr::{ExtendedMaterial, MaterialExtension},
+    post_process::{
+        bloom::Bloom,
+        effect_stack::{ChromaticAberration, Vignette},
+    },
+    prelude::*,
+    render::{
+        render_resource::{AsBindGroup, TextureFormat},
+        view::Msaa,
+    },
+    shader::ShaderRef,
+    ui_render::prelude::{MaterialNode, UiMaterial, UiMaterialPlugin},
+    window::PrimaryWindow,
+};
+
+/// Seen by both the main and the mirror camera.
+pub const WORLD_LAYER: usize = 0;
+/// Reflective ground; hidden from the mirror so it never samples its own target.
+pub const ROAD_LAYER: usize = 1;
+/// Cockpit interior and HUD-only geometry, never reflected.
+pub const COCKPIT_LAYER: usize = 2;
+
+#[derive(Resource, Clone)]
+pub struct GraphicsSettings {
+    pub bloom: f32,
+    pub fog: f32,
+    pub exposure_ev: f32,
+    pub reflections: bool,
+    pub volumetrics: bool,
+    pub vignette: bool,
+    pub rain: bool,
+}
+
+impl Default for GraphicsSettings {
+    fn default() -> Self {
+        Self {
+            bloom: 0.09,
+            fog: 0.007,
+            exposure_ev: 9.0,
+            reflections: true,
+            volumetrics: true,
+            vignette: true,
+            rain: true,
+        }
+    }
+}
+
+#[derive(Component)]
+pub struct MainCamera;
+#[derive(Component)]
+pub struct MirrorCamera;
+
+pub type WetMaterial = ExtendedMaterial<StandardMaterial, WetExtension>;
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+pub struct WetExtension {
+    #[texture(100)]
+    #[sampler(101)]
+    pub reflection: Handle<Image>,
+    #[uniform(102)]
+    pub params: Vec4,
+}
+
+impl MaterialExtension for WetExtension {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/wet_road.wesl".into()
+    }
+}
+
+#[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
+pub struct DomeMaterial {
+    #[uniform(0)]
+    pub params: Vec4,
+}
+
+impl Material for DomeMaterial {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/dome.wesl".into()
+    }
+
+}
+
+#[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
+pub struct RainMaterial {
+    #[uniform(0)]
+    pub params: Vec4,
+    /// x = share of streak columns drawn, set by the weather level.
+    #[uniform(1)]
+    pub weather: Vec4,
+}
+
+impl UiMaterial for RainMaterial {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/rain.wesl".into()
+    }
+}
+
+#[derive(Resource)]
+pub struct Reflection(pub Handle<Image>);
+
+#[derive(Resource)]
+pub struct Rain(pub Handle<RainMaterial>);
+
+pub struct RendererPlugin;
+
+impl Plugin for RendererPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((
+            MaterialPlugin::<WetMaterial>::default(),
+            MaterialPlugin::<DomeMaterial>::default(),
+            UiMaterialPlugin::<RainMaterial>::default(),
+        ))
+        .init_resource::<GraphicsSettings>()
+        .init_resource::<Weather>()
+        .insert_resource(ClearColor(Color::srgb(0.34, 0.41, 0.48)))
+        .insert_resource(GlobalAmbientLight {
+            color: Color::srgb(0.55, 0.66, 0.78),
+            brightness: 2300.0,
+            ..default()
+        })
+        .add_systems(PreStartup, setup_cameras)
+        .init_resource::<Strobes>()
+        .add_systems(Update, (resize_reflection, apply_settings, animate_materials, visor_stress))
+        .add_systems(Update, (weather::ease_weather, weather::apply_fog))
+        .add_systems(Update, (boost_model_glow, pulse_strobes).chain())
+        .add_systems(PostUpdate, sync_mirror.before(TransformSystems::Propagate));
+    }
+}
+
+fn reflection_size(window: Option<&Window>) -> Option<UVec2> {
+    let size = window.map(|w| uvec2(w.physical_width(), w.physical_height()))?;
+    // A minimized window reports zero; keep the old target instead.
+    (size.x > 1 && size.y > 1).then(|| size / 2)
+}
+
+fn new_target(images: &mut Assets<Image>, size: UVec2) -> Handle<Image> {
+    images.add(Image::new_target_texture(size.x, size.y, TextureFormat::Rgba16Float, None))
+}
+
+fn haze() -> DistanceFog {
+    DistanceFog {
+        color: Color::srgb(0.3, 0.37, 0.43),
+        falloff: FogFalloff::Exponential { density: HAZE_DENSITY },
+        ..default()
+    }
+}
+
+fn main_fog() -> VolumetricFog {
+    VolumetricFog { ambient_intensity: 0.08, step_count: 48, ..default() }
+}
+
+fn setup_cameras(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut rain: ResMut<Assets<RainMaterial>>,
+    settings: Res<GraphicsSettings>,
+) {
+    let target = new_target(&mut images, uvec2(800, 450));
+    commands.insert_resource(Reflection(target.clone()));
+    commands.insert_resource(Rain(rain.add(RainMaterial { params: Vec4::ZERO, weather: Vec4::ZERO })));
+
+    let projection = || {
+        Projection::Perspective(PerspectiveProjection {
+            fov: 72f32.to_radians(),
+            far: 1600.0,
+            ..default()
+        })
+    };
+
+    commands.spawn((
+        MainCamera,
+        Camera3d::default(),
+        projection(),
+        Hdr,
+        Msaa::Off,
+        Fxaa::default(),
+        Tonemapping::AcesFitted,
+        Exposure { ev100: settings.exposure_ev },
+        Bloom { intensity: settings.bloom, ..Bloom::NATURAL },
+        (
+            Vignette { intensity: 0.75, radius: 0.8, smoothness: 3.0, ..default() },
+            ChromaticAberration { intensity: 0.0, ..default() },
+        ),
+        main_fog(),
+        haze(),
+        Transform::from_xyz(0.0, 30.0, 200.0),
+        RenderLayers::from_layers(&[WORLD_LAYER, ROAD_LAYER, COCKPIT_LAYER]),
+        IsDefaultUiCamera,
+    ));
+    commands.spawn((
+        MirrorCamera,
+        Camera3d::default(),
+        Camera { order: -2, invert_culling: true, ..default() },
+        RenderTarget::Image(target.into()),
+        projection(),
+        Hdr,
+        Msaa::Off,
+        Tonemapping::None,
+        haze(),
+        Exposure { ev100: settings.exposure_ev },
+        Transform::default(),
+        RenderLayers::layer(WORLD_LAYER),
+    ));
+    commands.spawn((
+        FogVolume {
+            fog_color: Color::srgb(0.45, 0.52, 0.55),
+            density_factor: settings.fog,
+            absorption: 0.0,
+            scattering: 0.35,
+            ..default()
+        },
+        Transform::from_xyz(0.0, 90.0, 0.0).with_scale(vec3(940.0, 190.0, 940.0)),
+    ));
+}
+
+/// The camera mirrored across the ground plane y = 0, with an oblique near plane
+/// on that plane so nothing below the street leaks into the reflection.
+pub fn mirrored_view(camera: &Transform) -> (Transform, Vec4) {
+    let mirrored = Transform::from_matrix(
+        Mat4::from_mat3a(reflection_matrix(Vec3::Y)) * camera.to_matrix(),
+    );
+    let view_normal = (camera.rotation.inverse() * Vec3::NEG_Y).normalize();
+    let height = camera.translation.y.max(0.2);
+    (mirrored, view_normal.extend(-height))
+}
+
+fn sync_mirror(
+    main: Single<(&Transform, &Projection), (With<MainCamera>, Without<MirrorCamera>)>,
+    mirror: Single<(&mut Transform, &mut Projection, &mut Camera), With<MirrorCamera>>,
+    settings: Res<GraphicsSettings>,
+) {
+    let (main_transform, main_projection) = main.into_inner();
+    let (mut transform, mut projection, mut camera) = mirror.into_inner();
+    camera.is_active = settings.reflections;
+    let Projection::Perspective(main_projection) = main_projection else { return };
+    let (mirrored, clip) = mirrored_view(main_transform);
+    *transform = mirrored;
+    *projection = Projection::Perspective(PerspectiveProjection {
+        near_clip_plane: clip,
+        ..main_projection.clone()
+    });
+}
+
+fn resize_reflection(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut reflection: ResMut<Reflection>,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<WetMaterial>>,
+    mut target: Single<&mut RenderTarget, With<MirrorCamera>>,
+) {
+    let Some(size) = reflection_size(windows.single().ok()) else { return };
+    if images.get(&reflection.0).is_none_or(|i| i.size() == size) {
+        return;
+    }
+    let image = new_target(&mut images, size);
+    **target = RenderTarget::Image(image.clone().into());
+    let ids: Vec<_> = materials.ids().collect();
+    for id in ids {
+        if let Some(mut material) = materials.get_mut(id) {
+            material.extension.reflection = image.clone();
+        }
+    }
+    reflection.0 = image;
+}
+
+fn apply_settings(
+    settings: Res<GraphicsSettings>,
+    mut commands: Commands,
+    camera: Single<(Entity, &mut Bloom, &mut Exposure, &mut Vignette), With<MainCamera>>,
+    mut mirror: Single<&mut Exposure, (With<MirrorCamera>, Without<MainCamera>)>,
+    lights: Query<(), With<VolumetricLight>>,
+) {
+    if !settings.is_changed() || lights.is_empty() {
+        return;
+    }
+    let (entity, mut bloom, mut exposure, mut vignette) = camera.into_inner();
+    bloom.intensity = settings.bloom;
+    exposure.ev100 = settings.exposure_ev;
+    mirror.ev100 = settings.exposure_ev;
+    vignette.intensity = if settings.vignette { 0.75 } else { 0.0 };
+    // Fog density is written every frame by weather::apply_fog.
+    if settings.volumetrics {
+        commands.entity(entity).insert(main_fog());
+    } else {
+        commands.entity(entity).remove::<VolumetricFog>();
+    }
+}
+
+fn animate_materials(
+    time: Res<Time>,
+    settings: Res<GraphicsSettings>,
+    weather: Res<Weather>,
+    mut wet: ResMut<Assets<WetMaterial>>,
+    mut domes: ResMut<Assets<DomeMaterial>>,
+    mut rain: ResMut<Assets<RainMaterial>>,
+    rain_handle: Res<Rain>,
+    view: Res<crate::player::ViewState>,
+    state: Res<State<crate::GameState>>,
+) {
+    let t = time.elapsed_secs_wrapped();
+    let strength = if settings.reflections { 1.0 } else { 0.0 };
+    let ids: Vec<_> = wet.ids().collect();
+    for id in ids {
+        if let Some(mut m) = wet.get_mut(id) {
+            // z = wetness: 1 is the mission default, higher pools more water.
+            m.extension.params = vec4(strength, t, weather.level.max(0.0), 0.0);
+        }
+    }
+    let ids: Vec<_> = domes.ids().collect();
+    for id in ids {
+        if let Some(mut m) = domes.get_mut(id) {
+            m.params.w = t;
+        }
+    }
+    if let Some(mut m) = rain.get_mut(&rain_handle.0) {
+        let on = if settings.rain { 1.0 } else { 0.0 };
+        let parked = matches!(
+            state.get(),
+            crate::GameState::Menu
+                | crate::GameState::Briefing
+                | crate::GameState::MissionComplete
+                | crate::GameState::GameOver
+        );
+        let glass = if view.cockpit && !parked { on } else { 0.0 };
+        m.params = vec4(t, on * 0.38, glass * 0.22, view.airspeed);
+        m.weather = vec4(weather::rain_keep(weather.level), 0.0, 0.0, 0.0);
+    }
+}
+
+/// Chromatic fringing that flares on each hit while hull or shield is under 30%.
+fn visor_stress(
+    state: Res<State<crate::GameState>>,
+    players: Query<&crate::player::Player>,
+    mut camera: Query<&mut ChromaticAberration, With<MainCamera>>,
+) {
+    let low = players.iter().any(|p| p.hull < 30.0 || p.shield < 30.0);
+    let since_hit = players.iter().map(|p| p.since_hit).fold(f32::MAX, f32::min);
+    let intensity = aberration(*state.get() == crate::GameState::Playing, low, since_hit);
+    for mut ca in &mut camera {
+        ca.intensity = intensity;
+    }
+}
+
+fn aberration(playing: bool, low: bool, since_hit: f32) -> f32 {
+    if playing && low { 0.03 * (1.0 - since_hit).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Police lightbar materials, pulsed red and blue in turn.
+#[derive(Resource, Default)]
+struct Strobes(Vec<(Handle<StandardMaterial>, LinearRgba, bool)>);
+
+/// Blender's emission strengths are far below what an exposed HDR camera shows.
+const MODEL_GLOW: f32 = 150.0;
+
+fn boost_model_glow(
+    added: Query<(&GltfMaterialName, &MeshMaterial3d<StandardMaterial>), Added<GltfMaterialName>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut done: Local<std::collections::HashSet<AssetId<StandardMaterial>>>,
+    mut strobes: ResMut<Strobes>,
+) {
+    for (name, handle) in &added {
+        // Instances share materials, so each is boosted once.
+        if name.0 == "screen" || !done.insert(handle.id()) {
+            continue;
+        }
+        let Some(mut material) = materials.get_mut(&handle.0) else {
+            done.remove(&handle.id());
+            continue;
+        };
+        material.emissive = material.emissive * MODEL_GLOW;
+        material.emissive_exposure_weight = 1.0;
+        if name.0.starts_with("strobe") {
+            strobes.0.push((handle.0.clone(), material.emissive, name.0 == "strobe_red"));
+        }
+    }
+}
+
+fn pulse_strobes(time: Res<Time>, strobes: Res<Strobes>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    let red_turn = (time.elapsed_secs() * 3.0).fract() < 0.5;
+    for (handle, glow, red) in &strobes.0 {
+        if let Some(mut material) = materials.get_mut(handle) {
+            material.emissive = if *red == red_turn { *glow } else { *glow * 0.04 };
+        }
+    }
+}
+
+/// Full-screen rain layer, drawn under the HUD.
+pub fn rain_node(rain: &Rain) -> impl Bundle {
+    (
+        MaterialNode(rain.0.clone()),
+        Node {
+            position_type: PositionType::Absolute,
+            width: percent(100),
+            height: percent(100),
+            ..default()
+        },
+        GlobalZIndex(-10),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aberration_only_flares_briefly_when_low() {
+        assert_eq!(aberration(true, false, 0.0), 0.0);
+        assert_eq!(aberration(true, true, 5.0), 0.0);
+        assert!(aberration(true, true, 0.0) > 0.0);
+        assert_eq!(aberration(false, true, 0.0), 0.0);
+    }
+
+    #[test]
+    fn mirror_reflects_position_and_clips_at_ground() {
+        let camera = Transform::from_xyz(3.0, 20.0, -5.0).looking_at(vec3(3.0, 0.0, -30.0), Vec3::Y);
+        let (mirrored, clip) = mirrored_view(&camera);
+        assert!(mirrored.translation.abs_diff_eq(vec3(3.0, -20.0, -5.0), 1e-4));
+        // The point where the view ray meets the ground must lie on the clip plane.
+        let ground = vec3(3.0, 0.0, -30.0);
+        let in_view = camera.to_matrix().inverse().transform_point3(ground);
+        assert!((clip.truncate().dot(in_view) + clip.w).abs() < 1e-3);
+    }
+}
