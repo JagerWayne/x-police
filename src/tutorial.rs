@@ -255,7 +255,7 @@ fn progress(
     siren: Res<Siren>,
     mut tutorial: ResMut<Tutorial>,
     mut ship: Query<(&Transform, &mut Player)>,
-    targets: Query<&Target, With<Practice>>,
+    mut targets: Query<(&Target, &mut Transform), (With<Practice>, Without<Player>)>,
 ) {
     let Ok((transform, mut player)) = ship.single_mut() else { return };
     if *state.get() == GameState::Playing && !tutorial.spawned {
@@ -271,7 +271,7 @@ fn progress(
         cockpit: view.cockpit,
         engaged: arsenal.engaged,
         tracked: arsenal.tracked.is_some(),
-        truck_scanned: targets.iter().any(|t| t.kind == Kind::Truck && t.scanned),
+        truck_scanned: targets.iter().any(|(t, _)| t.kind == Kind::Truck && t.scanned),
         siren: siren.on,
         flare: counter.flare_cooldown,
         weapon: arsenal.selected,
@@ -281,10 +281,20 @@ fn progress(
         emp: arsenal.emp,
         f1: keys.just_pressed(KeyCode::F1),
     };
+    let step = tutorial.step;
     if keys.just_pressed(KeyCode::Tab) || tutorial.advance(&snap, touch::enabled()) {
         tutorial.finished = true;
         next.set(GameState::Briefing);
         return;
+    }
+    // A new step, or a target left far behind: both come back onto the avenue ahead of the nose.
+    let side = if transform.forward().z > 0.0 { 1.0 } else { -1.0 };
+    for (target, mut at) in &mut targets {
+        if step != tutorial.step || at.translation.distance(transform.translation) > 120.0 {
+            let (ahead, lift) = if target.kind == Kind::Truck { (70.0, -8.0) } else { (95.0, 6.0) };
+            let z = (transform.translation.z + side * ahead).clamp(-220.0, 220.0);
+            at.translation = vec3(0.0, (transform.translation.y + lift).max(3.0), z);
+        }
     }
     // Practice never strands the pilot: no death, and ammo and heat are topped up after this
     // frame's reading (so a shot is still seen on the next frame).
