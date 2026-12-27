@@ -51,14 +51,14 @@ pub struct Step {
 
 /// Every control, in the order a pilot would meet them. Each is done when its effect shows.
 pub const STEPS: &[Step] = &[
-    Step { pc: "Hold W to fly forward.", touch: "Push the left stick up.", pc_only: false, done: |n, _| n.thrust.z > 0.5 },
-    Step { pc: "Hold S to fly backwards.", touch: "Pull the left stick down.", pc_only: false, done: |n, _| n.thrust.z < -0.5 },
-    Step { pc: "Hold A to strafe left.", touch: "Push the left stick left.", pc_only: false, done: |n, _| n.thrust.x < -0.5 },
-    Step { pc: "Hold D to strafe right.", touch: "Push the left stick right.", pc_only: false, done: |n, _| n.thrust.x > 0.5 },
-    Step { pc: "Hold SPACE or E to climb.", touch: "Slide the climb slider up.", pc_only: false, done: |n, _| n.thrust.y > 0.5 },
-    Step { pc: "Hold CTRL or Q to dive.", touch: "Slide the climb slider down.", pc_only: false, done: |n, _| n.thrust.y < -0.5 },
-    Step { pc: "Move the mouse left or right to turn the nose.", touch: "Push the right stick left or right to turn.", pc_only: false, done: |n, _| n.look.x.abs() > 0.004 },
-    Step { pc: "Move the mouse up or down to pitch the nose.", touch: "Push the right stick up or down to pitch.", pc_only: false, done: |n, _| n.look.y.abs() > 0.004 },
+    Step { pc: "Hold W to fly forward.", touch: "Push the right stick up.", pc_only: false, done: |n, _| n.thrust.z > 0.5 },
+    Step { pc: "Hold S to fly backwards.", touch: "Pull the right stick down.", pc_only: false, done: |n, _| n.thrust.z < -0.5 },
+    Step { pc: "Hold A to strafe left.", touch: "Push the right stick left to strafe.", pc_only: false, done: |n, _| n.thrust.x < -0.5 },
+    Step { pc: "Hold D to strafe right.", touch: "Push the right stick right to strafe.", pc_only: false, done: |n, _| n.thrust.x > 0.5 },
+    Step { pc: "Hold SPACE or E to climb.", touch: "Push the left stick up to climb.", pc_only: false, done: |n, _| n.thrust.y > 0.5 },
+    Step { pc: "Hold CTRL or Q to dive.", touch: "Pull the left stick down to descend.", pc_only: false, done: |n, _| n.thrust.y < -0.5 },
+    Step { pc: "Move the mouse left or right to turn the nose.", touch: "Push the left stick left or right to turn.", pc_only: false, done: |n, _| n.look.x.abs() > 0.004 },
+    Step { pc: "Move the mouse up or down to pitch the nose.", touch: "Hold FIRE and drag up or down to pitch the nose.", pc_only: false, done: |n, _| n.look.y.abs() > 0.004 },
     Step { pc: "Tap SHIFT to dash.", touch: "Tap DASH.", pc_only: false, done: |n, _| n.boost_cooldown > 0.0 },
     Step { pc: "Press V to switch to decoupled flight.", touch: "Tap MODE to switch to decoupled flight.", pc_only: false, done: |n, _| n.decoupled },
     Step { pc: "Press V again for coupled flight.", touch: "Tap MODE again for coupled flight.", pc_only: false, done: |n, _| !n.decoupled },
@@ -142,7 +142,7 @@ fn briefing_run(tutorial: Res<Tutorial>, state: Res<State<GameState>>) -> bool {
 /// Practice targets: the marked truck to scan and the drone to lock and shoot. Tagged
 /// `MissionEntity`, so restarting a sortie clears them.
 #[derive(Component)]
-struct Practice;
+pub(crate) struct Practice;
 
 #[derive(Component)]
 struct Prompt;
@@ -240,7 +240,7 @@ fn spawn_practice(commands: &mut Commands, meshes: &mut Assets<Mesh>, materials:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn progress(
+pub(crate) fn progress(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,

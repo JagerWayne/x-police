@@ -176,7 +176,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
             ..default()
         }
     };
-    // The phone HUD drops what the touch buttons, slider or radar already show: the bottom weapon
+    // The phone HUD drops what the touch buttons or radar already show: the bottom weapon
     // block and the bottom readout column.
     let phone = crate::touch::enabled();
     let desktop_only = if phone { Display::None } else { Display::Flex };
@@ -519,7 +519,7 @@ fn banner(
     let (message, color) = match state.get() {
         GameState::GameOver if burning => (String::new(), RED),
         GameState::Menu if phone => (
-            "X - P O L I C E\nSector 9 airborne patrol\n\nTAP LEFT: TUTORIAL (skippable)    TAP RIGHT: MISSION 1\n\nLeft stick: forward, back, strafe      Right stick: turn 360 and pitch\nLeft slider: climb and dive      FIRE, SCAN, LOCK, SIREN on the right\nPAUSE, then AIM: STICKS or AIM: DRAG (drag to aim anywhere)".to_string(),
+            "X - P O L I C E\nSector 9 airborne patrol\n\nTAP LEFT: TUTORIAL (skippable)    TAP RIGHT: MISSION 1\n\nLeft stick: climb, descend, turn      Right stick: forward, back, strafe\nHold FIRE or SCAN and drag to aim      LOCK points at the target".to_string(),
             GREEN,
         ),
         GameState::Briefing if tutorial.active && phone => ("TUTORIAL - HAVR-X FLIGHT SCHOOL\n\nEvery control, one step at a time. Nothing can hurt you here.\nThe SKIP button leaves the tutorial at any time.\n\nTAP TO BEGIN".to_string(), GREEN),
