@@ -5,17 +5,24 @@ pub mod collision;
 mod geometry;
 
 use bevy::{
-    camera::visibility::RenderLayers,
+    camera::visibility::{RenderLayers, VisibilityRange},
     light::{CascadeShadowConfigBuilder, NotShadowCaster, VolumetricLight},
     mesh::MeshBuilder as _,
     prelude::*,
 };
 
 use crate::renderer::{
-    DomeMaterial, FacadeMaterial, ROAD_LAYER, Reflection, WetExtension, WetMaterial, WindowLights, textures,
+    DomeMaterial, FacadeMaterial, ROAD_LAYER, Reflection, VIEW_DISTANCE, WetExtension, WetMaterial, WindowLights, textures,
 };
 use collision::{Aabb, Capsule, Colliders, DOME_RADIUS};
 use geometry::MeshBuilder;
+
+/// Phone-only distance band, in metres from the camera: visible from `from` to `to`. Callers
+/// insert it with `insert_if(.., || phone)`, so desktop never gets the component. Measured to
+/// the bounds centre, so a tall tower is not judged from its ground origin.
+pub fn lod(from: f32, to: f32) -> VisibilityRange {
+    VisibilityRange { use_aabb: true, ..VisibilityRange::abrupt(from, to) }
+}
 
 /// Half width of the central patrol avenue. Nothing stands in it below y = 20.
 pub const AVENUE: f32 = 22.0;
@@ -225,6 +232,7 @@ fn generate(
     reflection: Res<Reflection>,
 ) {
     let mut rng = Rng(7);
+    let phone = crate::touch::enabled();
     // Solid geometry, collected here and handed to `Colliders` at the end.
     let mut solids: Vec<Aabb> = Vec::new();
     let mut capsules: Vec<Capsule> = Vec::new();
@@ -327,9 +335,10 @@ fn generate(
     };
 
     // A unit cube scaled into place; used for everything without a facade texture.
-    let mut blocks: Vec<(Vec3, Vec3, Handle<StandardMaterial>, bool)> = Vec::new();
-    let mut slab = |center: Vec3, size: Vec3, material: &Handle<StandardMaterial>, solid: bool| {
-        blocks.push((center, size, material.clone(), solid));
+    // `band` is the phone drop-out distance; `None` for long pieces, which would vanish from their centre.
+    let mut blocks: Vec<(Vec3, Vec3, Handle<StandardMaterial>, bool, Option<f32>)> = Vec::new();
+    let mut slab = |center: Vec3, size: Vec3, material: &Handle<StandardMaterial>, solid: bool, band: Option<f32>| {
+        blocks.push((center, size, material.clone(), solid, band));
     };
 
     let columns: Vec<f32> = (0..9).flat_map(|k| [-1.0, 1.0].map(|s| s * (36.0 + k as f32 * PITCH))).collect();
@@ -363,11 +372,23 @@ fn generate(
                 towers += 1;
                 let facade = &facades[rng.pick(facades.len())];
                 // Trim and wall units are detail: they skip the shadow pass.
-                commands.spawn((Mesh3d(variant.walls.clone()), MeshMaterial3d(facade.clone()), Transform::from_translation(center)));
-                for (mesh, material, shadows) in [
-                    (&variant.roofs, &roof, true),
-                    (&variant.trim, &concrete, false),
-                    (&variant.metal, &steel, false),
+                commands
+                    .spawn((Mesh3d(variant.walls.clone()), MeshMaterial3d(facade.clone()), Transform::from_translation(center)))
+                    .insert_if(lod(0.0, 180.0), || phone);
+                // Phone only: beyond the detail bands, the same boxes in the dark roof material.
+                if phone {
+                    commands.spawn((
+                        Mesh3d(variant.walls.clone()),
+                        MeshMaterial3d(roof.clone()),
+                        Transform::from_translation(center),
+                        NotShadowCaster,
+                        lod(180.0, VIEW_DISTANCE),
+                    ));
+                }
+                for (mesh, material, shadows, far) in [
+                    (&variant.roofs, &roof, true, VIEW_DISTANCE),
+                    (&variant.trim, &concrete, false, 110.0),
+                    (&variant.metal, &steel, false, 60.0),
                 ] {
                     let mut entity = commands.spawn((
                         Mesh3d(mesh.clone()),
@@ -377,6 +398,7 @@ fn generate(
                     if !shadows {
                         entity.insert(NotShadowCaster);
                     }
+                    entity.insert_if(lod(0.0, far), || phone);
                 }
                 for &(size, base) in &variant.tiers {
                     solids.push(Aabb::new(center + Vec3::Y * (base + size.y / 2.0), size));
@@ -401,11 +423,11 @@ fn generate(
                 // Rooftop HVAC and antennas.
                 let s = vec3(rng.range(1.2, 2.6), rng.range(0.8, 1.6), rng.range(1.2, 2.6));
                 let at = vec3(rng.range(-0.3, 0.3) * size.x, top + s.y / 2.0, rng.range(-0.3, 0.3) * size.z);
-                slab(center + at, s, &steel, true);
+                slab(center + at, s, &steel, true, Some(110.0));
                 if rng.f() < 0.45 {
                     let h = rng.range(5.0, 14.0);
-                    slab(center + Vec3::Y * (top + h / 2.0), vec3(0.18, h, 0.18), &steel, true);
-                    slab(center + Vec3::Y * (top + h), Vec3::splat(0.4), &red, false);
+                    slab(center + Vec3::Y * (top + h / 2.0), vec3(0.18, h, 0.18), &steel, true, Some(110.0));
+                    slab(center + Vec3::Y * (top + h), Vec3::splat(0.4), &red, false, Some(110.0));
                 }
                 // Neon on the faces that look onto the avenue or cross streets.
                 let avenue_side = bx.abs() < 50.0;
@@ -418,58 +440,66 @@ fn generate(
                     } else {
                         (&sign_mesh, &signs, rng.range(6.0, (first.y - 4.0).max(7.0)))
                     };
-                    commands.spawn((
-                        Mesh3d(mesh.clone()),
-                        MeshMaterial3d(set[rng.pick(set.len())].clone()),
-                        Transform::from_translation(center + face * reach + Vec3::Y * y)
-                            .looking_to(-face, Vec3::Y),
-                        NotShadowCaster,
-                    ));
+                    commands
+                        .spawn((
+                            Mesh3d(mesh.clone()),
+                            MeshMaterial3d(set[rng.pick(set.len())].clone()),
+                            Transform::from_translation(center + face * reach + Vec3::Y * y)
+                                .looking_to(-face, Vec3::Y),
+                            NotShadowCaster,
+                        ))
+                        .insert_if(lod(0.0, 160.0), || phone);
                 }
                 // Shopfront strips at street level, clear of the 0.25 m ledges.
                 let shop_face = if avenue_side && rng.f() < 0.5 { face } else { FACES[rng.pick(4)] };
                 if rng.f() < 0.3 {
                     let reach = (if shop_face.x != 0.0 { first.x } else { first.z }) / 2.0 + 0.5;
-                    commands.spawn((
-                        Mesh3d(shop_sign.clone()),
-                        MeshMaterial3d(shop_signs[rng.pick(shop_signs.len())].clone()),
-                        Transform::from_translation(center + shop_face * reach + Vec3::Y * 3.0)
-                            .looking_to(-shop_face, Vec3::Y),
-                        NotShadowCaster,
-                    ));
+                    commands
+                        .spawn((
+                            Mesh3d(shop_sign.clone()),
+                            MeshMaterial3d(shop_signs[rng.pick(shop_signs.len())].clone()),
+                            Transform::from_translation(center + shop_face * reach + Vec3::Y * 3.0)
+                                .looking_to(-shop_face, Vec3::Y),
+                            NotShadowCaster,
+                        ))
+                        .insert_if(lod(0.0, 160.0), || phone);
                 }
                 // Billboards on the flat-sided tall towers, on the avenue face, at a few
                 // blocks near the middle of the avenue.
                 let slab_tower = index == 6 || index == 12;
                 if placed_billboards < 4 && avenue_side && slab_tower && k % 2 == 0 && k.abs() <= 2 && ox * bx.signum() < 0.0 {
                     let y = top * 0.5;
-                    commands.spawn((
-                        Mesh3d(billboard_mesh.clone()),
-                        MeshMaterial3d(billboards[placed_billboards].clone()),
-                        Transform::from_translation(center + face * (reach + 0.4) + Vec3::Y * y)
-                            .looking_to(-face, Vec3::Y),
-                        NotShadowCaster,
-                    ));
+                    commands
+                        .spawn((
+                            Mesh3d(billboard_mesh.clone()),
+                            MeshMaterial3d(billboards[placed_billboards].clone()),
+                            Transform::from_translation(center + face * (reach + 0.4) + Vec3::Y * y)
+                                .looking_to(-face, Vec3::Y),
+                            NotShadowCaster,
+                        ))
+                        .insert_if(lod(0.0, 160.0), || phone);
                     // The 14 m panel, a slab 0.4 m thick on the facade.
                     let panel = if face.x != 0.0 { vec3(0.4, 8.0, 14.0) } else { vec3(14.0, 8.0, 0.4) };
                     solids.push(Aabb::new(center + face * (reach + 0.4) + Vec3::Y * y, panel));
                     placed_billboards += 1;
                 }
                 if searchlights < 4 && bx.abs() < 50.0 && ox * bx.signum() < 0.0 && k % 4 == 1 && oz < 0.0 {
-                    commands.spawn((
-                        SpotLight {
-                            color: Color::srgb(0.75, 0.9, 1.0),
-                            intensity: 60_000_000.0,
-                            range: 260.0,
-                            inner_angle: 0.05,
-                            outer_angle: 0.11,
-                            shadow_maps_enabled: true,
-                            ..default()
-                        },
-                        VolumetricLight,
-                        Searchlight { phase: searchlights as f32 * 1.7 },
-                        Transform::from_translation(center + Vec3::Y * (top + 3.0)),
-                    ));
+                    // Phone: no shadow map or volumetric beam for a light this far off.
+                    commands
+                        .spawn((
+                            SpotLight {
+                                color: Color::srgb(0.75, 0.9, 1.0),
+                                intensity: 60_000_000.0,
+                                range: 260.0,
+                                inner_angle: 0.05,
+                                outer_angle: 0.11,
+                                shadow_maps_enabled: !phone,
+                                ..default()
+                            },
+                            Searchlight { phase: searchlights as f32 * 1.7 },
+                            Transform::from_translation(center + Vec3::Y * (top + 3.0)),
+                        ))
+                        .insert_if(VolumetricLight, || !phone);
                     searchlights += 1;
                 }
             }
@@ -478,7 +508,7 @@ fn generate(
 
     // Sidewalks along the avenue, between the road and the towers.
     for side in [-1.0, 1.0] {
-        slab(vec3(side * (AVENUE + 0.4), 0.06, 0.0), vec3(0.8, 0.12, CITY_RADIUS * 2.0), &concrete, false);
+        slab(vec3(side * (AVENUE + 0.4), 0.06, 0.0), vec3(0.8, 0.12, CITY_RADIUS * 2.0), &concrete, false, None);
     }
 
     // Street furniture along the avenue and side streets.
@@ -492,17 +522,19 @@ fn generate(
         while z < reach {
             for side in [-1.0, 1.0] {
                 let at = vec3(x + side * edge, 0.0, z);
-                commands.spawn((
-                    Mesh3d(pole.clone()),
-                    MeshMaterial3d(steel.clone()),
-                    Transform::from_translation(at + Vec3::Y * 3.5).with_scale(vec3(1.0, 7.0, 1.0)),
-                    NotShadowCaster,
-                ));
+                commands
+                    .spawn((
+                        Mesh3d(pole.clone()),
+                        MeshMaterial3d(steel.clone()),
+                        Transform::from_translation(at + Vec3::Y * 3.5).with_scale(vec3(1.0, 7.0, 1.0)),
+                        NotShadowCaster,
+                    ))
+                    .insert_if(lod(0.0, 110.0), || phone);
                 let arm = if k == 0 { 0.0 } else { -side * 0.5 };
-                slab(at + vec3(arm, 7.0, 0.0), head, &amber, true);
+                slab(at + vec3(arm, 7.0, 0.0), head, &amber, true, Some(110.0));
                 solids.push(Aabb::new(at + Vec3::Y * 3.5, vec3(0.3, 7.0, 0.3)));
                 for b in 1..4 {
-                    slab(at + vec3(side * 0.6, 0.45, b as f32 * 4.0), vec3(0.3, 0.9, 0.3), &steel, false);
+                    slab(at + vec3(side * 0.6, 0.45, b as f32 * 4.0), vec3(0.3, 0.9, 0.3), &steel, false, Some(60.0));
                 }
             }
             z += 22.0;
@@ -510,7 +542,7 @@ fn generate(
         // Lane markings.
         let mut z = -reach;
         while z < reach {
-            slab(vec3(x, 0.03, z), vec3(0.25, 0.02, 3.0), &lane, false);
+            slab(vec3(x, 0.03, z), vec3(0.25, 0.02, 3.0), &lane, false, Some(110.0));
             z += 8.0;
         }
     }
@@ -520,21 +552,25 @@ fn generate(
     for k in -6..=6 {
         let z = street_z(k);
         for dz in [-6.0, 6.0] {
-            commands.spawn((
-                Mesh3d(zebra.clone()),
-                MeshMaterial3d(lane.clone()),
-                Transform::from_xyz(0.0, 0.03, z + dz),
-                NotShadowCaster,
-            ));
+            commands
+                .spawn((
+                    Mesh3d(zebra.clone()),
+                    MeshMaterial3d(lane.clone()),
+                    Transform::from_xyz(0.0, 0.03, z + dz),
+                    NotShadowCaster,
+                ))
+                .insert_if(lod(0.0, 110.0), || phone);
         }
         for side in [-1.0, 1.0] {
             for dz in [-6.0, 6.0] {
-                commands.spawn((
-                    Mesh3d(bollard.clone()),
-                    MeshMaterial3d(lane.clone()),
-                    Transform::from_translation(vec3(side * 22.4, 0.45, z + dz)).with_scale(vec3(1.0, 0.9, 1.0)),
-                    NotShadowCaster,
-                ));
+                commands
+                    .spawn((
+                        Mesh3d(bollard.clone()),
+                        MeshMaterial3d(lane.clone()),
+                        Transform::from_translation(vec3(side * 22.4, 0.45, z + dz)).with_scale(vec3(1.0, 0.9, 1.0)),
+                        NotShadowCaster,
+                    ))
+                    .insert_if(lod(0.0, 110.0), || phone);
                 solids.push(Aabb::new(vec3(side * 22.4, 0.45, z + dz), vec3(0.36, 0.9, 0.36)));
             }
         }
@@ -547,18 +583,22 @@ fn generate(
         for side in [-1.0, 1.0] {
             for dz in [-6.5, 6.5] {
                 let x = side * 25.0;
-                commands.spawn((
-                    Mesh3d(trunk.clone()),
-                    MeshMaterial3d(concrete.clone()),
-                    Transform::from_xyz(x, 1.75, z + dz).with_scale(vec3(1.0, 3.5, 1.0)),
-                    NotShadowCaster,
-                ));
-                commands.spawn((
-                    Mesh3d(crown.clone()),
-                    MeshMaterial3d(leaves.clone()),
-                    Transform::from_xyz(x, 5.4, z + dz),
-                    NotShadowCaster,
-                ));
+                commands
+                    .spawn((
+                        Mesh3d(trunk.clone()),
+                        MeshMaterial3d(concrete.clone()),
+                        Transform::from_xyz(x, 1.75, z + dz).with_scale(vec3(1.0, 3.5, 1.0)),
+                        NotShadowCaster,
+                    ))
+                    .insert_if(lod(0.0, 110.0), || phone);
+                commands
+                    .spawn((
+                        Mesh3d(crown.clone()),
+                        MeshMaterial3d(leaves.clone()),
+                        Transform::from_xyz(x, 5.4, z + dz),
+                        NotShadowCaster,
+                    ))
+                    .insert_if(lod(0.0, 110.0), || phone);
                 // Trunk, and the crown boxed up to its 2.4 m radius.
                 solids.push(Aabb::new(vec3(x, 1.75, z + dz), vec3(0.4, 3.5, 0.4)));
                 solids.push(Aabb::new(vec3(x, 5.4, z + dz), Vec3::splat(4.8)));
@@ -643,11 +683,11 @@ fn generate(
 
     // Elevated road decks crossing the avenue, lit red underneath.
     for z in [street_z(-3), street_z(3)] {
-        slab(vec3(0.0, 22.0, z), vec3(150.0, 1.6, 12.0), &steel, true);
+        slab(vec3(0.0, 22.0, z), vec3(150.0, 1.6, 12.0), &steel, true, None);
         for side in [-1.0, 1.0] {
-            slab(vec3(0.0, 23.2, z + side * 5.8), vec3(150.0, 0.25, 0.25), &cyan, true);
-            slab(vec3(0.0, 21.1, z + side * 4.0), vec3(120.0, 0.15, 0.4), &red, false);
-            slab(vec3(side * 26.0, 11.0, z), vec3(3.0, 22.0, 4.0), &steel, true);
+            slab(vec3(0.0, 23.2, z + side * 5.8), vec3(150.0, 0.25, 0.25), &cyan, true, None);
+            slab(vec3(0.0, 21.1, z + side * 4.0), vec3(120.0, 0.15, 0.4), &red, false, None);
+            slab(vec3(side * 26.0, 11.0, z), vec3(3.0, 22.0, 4.0), &steel, true, None);
         }
         for x in [-12.0, 12.0] {
             commands.spawn((
@@ -660,7 +700,7 @@ fn generate(
     // Guide strips of the elevated air lanes.
     for k in [-2, -1, 1, 2] {
         for y in [27.0, 43.0] {
-            slab(vec3(street_x(k), y, 0.0), vec3(0.2, 0.12, 600.0), &cyan, false);
+            slab(vec3(street_x(k), y, 0.0), vec3(0.2, 0.12, 600.0), &cyan, false, None);
         }
     }
 
@@ -668,14 +708,14 @@ fn generate(
     let (start, end) = (TUNNEL_Z + 10.0, TUNNEL_Z - 60.0);
     let (mid, length) = ((start + end) / 2.0, start - end);
     for side in [-1.0, 1.0] {
-        slab(vec3(side * 21.0, 9.0, mid), vec3(6.0, 18.0, length), &steel, true);
-        slab(vec3(side * 17.8, 4.0, mid), vec3(0.2, 0.3, length), &red, false);
+        slab(vec3(side * 21.0, 9.0, mid), vec3(6.0, 18.0, length), &steel, true, None);
+        slab(vec3(side * 17.8, 4.0, mid), vec3(0.2, 0.3, length), &red, false, None);
     }
-    slab(vec3(0.0, 20.0, mid), vec3(48.0, 4.0, length), &steel, true);
-    slab(vec3(0.0, 9.0, end), vec3(36.0, 18.0, 1.0), &roof, true);
+    slab(vec3(0.0, 20.0, mid), vec3(48.0, 4.0, length), &steel, true, None);
+    slab(vec3(0.0, 9.0, end), vec3(36.0, 18.0, 1.0), &roof, true, None);
     let mut z = start;
     while z > end {
-        slab(vec3(0.0, 17.8, z), vec3(34.0, 0.3, 0.6), &red, false);
+        slab(vec3(0.0, 17.8, z), vec3(34.0, 0.3, 0.6), &red, false, None);
         z -= 12.0;
     }
     commands.spawn((
@@ -683,7 +723,7 @@ fn generate(
         Transform::from_xyz(0.0, 13.0, TUNNEL_Z - 15.0),
     ));
 
-    for (center, size, material, solid) in blocks {
+    for (center, size, material, solid, band) in blocks {
         let mut entity = commands.spawn((
             Mesh3d(cube.clone()),
             MeshMaterial3d(material),
@@ -693,6 +733,9 @@ fn generate(
             solids.push(Aabb::new(center, size));
         } else {
             entity.insert(NotShadowCaster);
+        }
+        if let Some(end) = band {
+            entity.insert_if(lod(0.0, end), || phone);
         }
     }
 
@@ -738,13 +781,15 @@ fn generate(
     for &bx in &columns {
         for k in -9..9 {
             if textures::hash(bx as i32, k, 5) > 0.93 && vec2(bx, k as f32 * PITCH).length() < CITY_RADIUS {
-                commands.spawn((
-                    Mesh3d(plaza.clone()),
-                    MeshMaterial3d(glass.clone()),
-                    Transform::from_xyz(bx, 0.02, k as f32 * PITCH),
-                    RenderLayers::layer(ROAD_LAYER),
-                    NotShadowCaster,
-                ));
+                commands
+                    .spawn((
+                        Mesh3d(plaza.clone()),
+                        MeshMaterial3d(glass.clone()),
+                        Transform::from_xyz(bx, 0.02, k as f32 * PITCH),
+                        RenderLayers::layer(ROAD_LAYER),
+                        NotShadowCaster,
+                    ))
+                    .insert_if(lod(0.0, VIEW_DISTANCE), || phone);
             }
         }
     }
@@ -785,17 +830,21 @@ fn generate(
                     outer_angle: 0.085,
                     ..default()
                 },
-                VolumetricLight,
                 Searchlight { phase: i as f32 * 2.1 },
                 Transform::from_translation(at).looking_to(vec3(-side, 0.4, -0.4), Vec3::Y),
                 Visibility::default(),
             ))
-            .with_child((
-                Mesh3d(beam_mesh.clone()),
-                MeshMaterial3d(beam.clone()),
-                Transform::from_xyz(0.0, 0.0, -55.0).with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-                NotShadowCaster,
-            ));
+            .insert_if(VolumetricLight, || !phone)
+            .with_children(|light| {
+                light
+                    .spawn((
+                        Mesh3d(beam_mesh.clone()),
+                        MeshMaterial3d(beam.clone()),
+                        Transform::from_xyz(0.0, 0.0, -55.0).with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                        NotShadowCaster,
+                    ))
+                    .insert_if(lod(0.0, 160.0), || phone);
+            });
     }
     *colliders = Colliders::new(solids, capsules);
     info!("city built: {} colliders, {} towers", colliders.boxes.len(), towers);

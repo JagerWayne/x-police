@@ -122,6 +122,7 @@ fn spawn_clutter(
     rooftops: Res<Rooftops>,
     mut colliders: ResMut<Colliders>,
 ) {
+    let phone = crate::touch::enabled();
     let handles: Vec<Handle<Mesh>> =
         KINDS.iter().map(|s| meshes.add(Cuboid::new(s.x, s.y, s.z))).collect();
     let material = materials.add(ClutterMaterial {
@@ -152,14 +153,16 @@ fn spawn_clutter(
             // Quarter turns keep each collision box exact: swap its footprint on odd turns.
             let footprint = if turn % 2 == 1 { vec3(size.z, size.y, size.x) } else { size };
             let center = roof.at + vec3(offset.x, size.y / 2.0, offset.y);
-            commands.spawn((
-                Mesh3d(handles[kind].clone()),
-                MeshMaterial3d(material.clone()),
-                Transform::from_translation(center)
-                    .with_rotation(Quat::from_rotation_y(turn as f32 * FRAC_PI_2)),
-                MeshTag::new(tag),
-                NotShadowCaster,
-            ));
+            commands
+                .spawn((
+                    Mesh3d(handles[kind].clone()),
+                    MeshMaterial3d(material.clone()),
+                    Transform::from_translation(center)
+                        .with_rotation(Quat::from_rotation_y(turn as f32 * FRAC_PI_2)),
+                    MeshTag::new(tag),
+                    NotShadowCaster,
+                ))
+                .insert_if(crate::world::lod(0.0, 110.0), || phone);
             boxes.push(Aabb::new(center, footprint));
         }
     }

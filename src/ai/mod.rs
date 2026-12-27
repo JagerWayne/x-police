@@ -281,6 +281,7 @@ pub fn spawn_civilians(commands: &mut Commands, meshes: &mut Assets<Mesh>, mater
     let mut glow = |c: LinearRgba| materials.add(StandardMaterial { emissive_exposure_weight: 1.0, emissive: c * 5400.0, ..default() });
     let head = glow(LinearRgba::rgb(1.0, 0.9, 0.7));
     let tail = glow(LinearRgba::rgb(1.0, 0.03, 0.01));
+    let phone = crate::touch::enabled();
     for i in 0..220i32 {
         let route = 1 + (i as usize % 15);
         commands
@@ -301,7 +302,8 @@ pub fn spawn_civilians(commands: &mut Commands, meshes: &mut Assets<Mesh>, mater
                         MeshMaterial3d(material.clone()),
                         Transform::from_xyz(0.0, 0.05, z),
                         NotShadowCaster,
-                    ));
+                    ))
+                    .insert_if(world::lod(0.0, 110.0), || phone);
                 }
             });
     }
@@ -336,11 +338,15 @@ pub fn spawn_escorts(commands: &mut Commands, assets: &AssetServer, meshes: &mut
     let tail = meshes.add(Cuboid::new(1.7, 0.2, 0.12));
     let paint = materials.add(StandardMaterial { base_color: Color::srgb(0.2, 0.22, 0.26), metallic: 0.7, perceptual_roughness: 0.2, ..default() });
     let red = materials.add(StandardMaterial { emissive_exposure_weight: 1.0, emissive: LinearRgba::rgb(1.0, 0.03, 0.01) * 4500.0, ..default() });
+    let phone = crate::touch::enabled();
     for i in 0..40usize {
         let rail = Rail::new(STREET_ROUTE + i % 4, 30.0 + (i / 4) as f32 * 24.0, 11.0);
         commands
             .spawn((Mesh3d(body.clone()), MeshMaterial3d(paint.clone()), Transform::default(), Target::new(Kind::Civilian, 25.0, 0.0, 2.4), rail, Body::along(CAR_LENGTH, CAR_HALF_WIDTH, 1.0), MissionEntity))
-            .with_child((Mesh3d(tail.clone()), MeshMaterial3d(red.clone()), Transform::from_xyz(0.0, 0.05, 2.02), NotShadowCaster));
+            .with_children(|car| {
+                car.spawn((Mesh3d(tail.clone()), MeshMaterial3d(red.clone()), Transform::from_xyz(0.0, 0.05, 2.02), NotShadowCaster))
+                    .insert_if(world::lod(0.0, 110.0), || phone);
+            });
     }
     let body = meshes.add(Cuboid::new(1.4, 0.45, 1.4));
     let lamp = meshes.add(Sphere::new(0.28));

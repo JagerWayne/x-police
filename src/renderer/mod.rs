@@ -9,7 +9,7 @@ use weather::{HAZE_DENSITY, Weather};
 
 use bevy::{
     anti_alias::fxaa::Fxaa,
-    camera::{Exposure, Hdr, RenderTarget, visibility::RenderLayers},
+    camera::{Exposure, Hdr, RenderTarget, primitives::Aabb, visibility::{RenderLayers, VisibilityRange, VisibilitySystems}},
     core_pipeline::{prepass::{DepthPrepass, NormalPrepass}, tonemapping::Tonemapping},
     gltf::GltfMaterialName,
     light::{DirectionalLightShadowMap, FogVolume, VolumetricFog, VolumetricLight},
@@ -55,8 +55,20 @@ pub struct GraphicsSettings {
     pub spot_shadows: bool,
 }
 
-/// Phone GPUs get the mobile preset as the default; desktop values are unchanged.
-pub const MOBILE: bool = cfg!(target_os = "android");
+/// Phone (Android, or `XP_TOUCH` on PC for testing) gets the mobile preset; desktop values are unchanged.
+pub fn phone() -> bool {
+    crate::touch::enabled()
+}
+
+/// Largest mesh radius (m) that gets a distance cut-off; bigger meshes always draw and rely on fog.
+const CULL_MAX_RADIUS: f32 = 60.0;
+
+/// Phone draw distance: geometry past this is culled and fully fogged to black.
+pub const VIEW_DISTANCE: f32 = 260.0;
+/// Phone fog starts here and reaches full black at `VIEW_DISTANCE`.
+/// Squared-exponential: 67% of the light left at 60 m, 26% at 110 m, 6% at 160 m, black by 225 m.
+/// A linear ramp leaves lit windows bright until the end, where they snap off.
+const FOG_DENSITY: f32 = 0.0105;
 
 impl Default for GraphicsSettings {
     fn default() -> Self {
@@ -68,12 +80,12 @@ impl Default for GraphicsSettings {
             saturation: 1.0,
             shadows: false,
             ssao: false,
-            reflections: true,
-            volumetrics: !MOBILE,
+            reflections: !phone(),
+            volumetrics: !phone(),
             vignette: true,
             rain: true,
-            reflection_divisor: if MOBILE { 4 } else { 2 },
-            spot_shadows: !MOBILE,
+            reflection_divisor: if phone() { 4 } else { 2 },
+            spot_shadows: !phone(),
         }
     }
 }
@@ -202,7 +214,7 @@ impl Plugin for RendererPlugin {
         ))
         .init_resource::<GraphicsSettings>()
         .init_resource::<Weather>()
-        .insert_resource(ClearColor(Color::srgb(0.34, 0.41, 0.48)))
+        .insert_resource(ClearColor(if phone() { Color::BLACK } else { Color::srgb(0.34, 0.41, 0.48) }))
         .insert_resource(DirectionalLightShadowMap { size: 2048 })
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.55, 0.66, 0.78),
@@ -215,6 +227,48 @@ impl Plugin for RendererPlugin {
         .add_systems(Update, (weather::ease_weather, weather::apply_fog))
         .add_systems(Update, (boost_model_glow, pulse_strobes).chain())
         .add_systems(PostUpdate, sync_mirror.before(TransformSystems::Propagate));
+    if phone() {
+        app.add_systems(Update, (hide_dome, fog_standard_materials))
+            .add_systems(PostUpdate, cull_by_distance.after(TransformSystems::Propagate).after(VisibilitySystems::CalculateBounds));
+    }
+    }
+}
+
+/// Phone: the frustum test ignores the far plane, so meshes get a distance cut-off at VIEW_DISTANCE
+/// plus their own radius. Beyond that they are fully fogged anyway. Huge meshes are left alone.
+fn cull_by_distance(
+    mut commands: Commands,
+    added: Query<(Entity, &Aabb, &GlobalTransform), (Added<Aabb>, Without<VisibilityRange>)>,
+) {
+    for (entity, aabb, global) in &added {
+        let radius = global.radius_vec3a(aabb.half_extents);
+        if radius > CULL_MAX_RADIUS {
+            continue;
+        }
+        let end = VIEW_DISTANCE + radius;
+        commands.entity(entity).insert(VisibilityRange { start_margin: 0.0..0.0, end_margin: end..end, use_aabb: true });
+    }
+}
+
+/// Phone: some StandardMaterials opt out of fog (searchlight beams), so they would glow past the fog.
+/// Fog is slight up close, so turning it on is harmless for near-field pieces such as the cockpit screen.
+fn fog_standard_materials(
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    added: Query<&MeshMaterial3d<StandardMaterial>, Added<MeshMaterial3d<StandardMaterial>>>,
+) {
+    for handle in &added {
+        if materials.get(&handle.0).is_some_and(|m| !m.fog_enabled) {
+            if let Some(mut material) = materials.get_mut(&handle.0) {
+                material.fog_enabled = true;
+            }
+        }
+    }
+}
+
+/// Phone: the biodome lies beyond VIEW_DISTANCE and its shader has no fog, so it is not drawn.
+fn hide_dome(mut commands: Commands, added: Query<Entity, Added<MeshMaterial3d<DomeMaterial>>>) {
+    for entity in &added {
+        commands.entity(entity).insert(Visibility::Hidden);
     }
 }
 
@@ -229,6 +283,14 @@ fn new_target(images: &mut Assets<Image>, size: UVec2) -> Handle<Image> {
 }
 
 fn haze() -> DistanceFog {
+    if phone() {
+        // Black fog of war: gone well before VIEW_DISTANCE, matching the black clear colour.
+        return DistanceFog {
+            color: Color::BLACK,
+            falloff: FogFalloff::ExponentialSquared { density: FOG_DENSITY },
+            ..default()
+        };
+    }
     DistanceFog {
         color: Color::srgb(0.3, 0.37, 0.43),
         falloff: FogFalloff::Exponential { density: HAZE_DENSITY },
@@ -258,7 +320,7 @@ fn setup_cameras(
     let projection = || {
         Projection::Perspective(PerspectiveProjection {
             fov: 72f32.to_radians(),
-            far: 1600.0,
+            far: if phone() { VIEW_DISTANCE + 10.0 } else { 1600.0 },
             ..default()
         })
     };
@@ -272,7 +334,7 @@ fn setup_cameras(
         Fxaa::default(),
         Tonemapping::AcesFitted,
         Exposure { ev100: settings.exposure_ev },
-        Bloom { intensity: settings.bloom, ..Bloom::NATURAL },
+        Bloom { intensity: settings.bloom, max_mip_dimension: if phone() { 256 } else { 512 }, ..Bloom::NATURAL },
         (
             Vignette { intensity: 0.75, radius: 0.8, smoothness: 3.0, ..default() },
             ChromaticAberration { intensity: 0.0, ..default() },
@@ -534,9 +596,9 @@ mod tests {
     fn default_preset_matches_platform() {
         let s = GraphicsSettings::default();
         assert!(!s.shadows && !s.ssao);
-        assert_eq!(s.volumetrics, !MOBILE);
-        assert_eq!(s.spot_shadows, !MOBILE);
-        assert_eq!(s.reflection_divisor, if MOBILE { 4 } else { 2 });
+        assert_eq!(s.volumetrics, !phone());
+        assert_eq!(s.spot_shadows, !phone());
+        assert_eq!(s.reflection_divisor, if phone() { 4 } else { 2 });
     }
 
     #[test]

@@ -65,8 +65,11 @@ pub fn apply_fog(
     mut volume: Query<&mut FogVolume>,
 ) {
     let scale = fog_scale(weather.level);
-    for mut fog in &mut haze {
-        fog.falloff = FogFalloff::Exponential { density: HAZE_DENSITY * scale };
+    // Phone keeps its fixed black linear fog, so the density writer must not overwrite it.
+    if !super::phone() {
+        for mut fog in &mut haze {
+            fog.falloff = FogFalloff::Exponential { density: HAZE_DENSITY * scale };
+        }
     }
     for mut fog in &mut volume {
         fog.density_factor = settings.fog * scale;

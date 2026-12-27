@@ -45,25 +45,28 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     let roughness = pbr_input.material.perceptual_roughness;
     let puddle = 1.0 - smoothstep(0.08, 0.2 + 0.35 * wet, roughness);
-    let world = in.world_position.xyz;
-    let ripple = ripples(world.xz * 0.9, params.y) * puddle;
-    // The baked normal map supplies the fine asphalt distortion.
-    let perturb = (pbr_input.N.xz - in.world_normal.xz) * 0.015 + ripple * 0.006;
+    // Reflections off (strength 0) add nothing, so skip the ripples and the five samples.
+    if params.x > 0.0 {
+        let world = in.world_position.xyz;
+        let ripple = ripples(world.xz * 0.9, params.y) * puddle;
+        // The baked normal map supplies the fine asphalt distortion.
+        let perturb = (pbr_input.N.xz - in.world_normal.xz) * 0.015 + ripple * 0.006;
 
-    let uv = (in.position.xy - view.viewport.xy) / view.viewport.zw + perturb;
-    let to_eye = normalize(view.world_position - world);
-    let fresnel = 0.04 + 0.96 * pow(1.0 - clamp(to_eye.y, 0.0, 1.0), 5.0);
+        let uv = (in.position.xy - view.viewport.xy) / view.viewport.zw + perturb;
+        let to_eye = normalize(view.world_position - world);
+        let fresnel = 0.04 + 0.96 * pow(1.0 - clamp(to_eye.y, 0.0, 1.0), 5.0);
 
-    let spread = vec2<f32>(0.0012, 0.006) * roughness;
-    var reflected = vec3<f32>(0.0);
-    for (var i = -2; i <= 2; i++) {
-        let at = clamp(uv + spread * f32(i), vec2<f32>(0.001), vec2<f32>(0.999));
-        reflected += textureSampleLevel(reflection_texture, reflection_sampler, at, 0.0).rgb;
+        let spread = vec2<f32>(0.0012, 0.006) * roughness;
+        var reflected = vec3<f32>(0.0);
+        for (var i = -2; i <= 2; i++) {
+            let at = clamp(uv + spread * f32(i), vec2<f32>(0.001), vec2<f32>(0.999));
+            reflected += textureSampleLevel(reflection_texture, reflection_sampler, at, 0.0).rgb;
+        }
+        reflected /= 5.0;
+
+        let amount = params.x * 0.65 * mix(0.25, 1.0, puddle) * clamp(fresnel * 5.0, 0.12, 1.0) * mix(0.7, 1.0, wet);
+        out.color = vec4<f32>(out.color.rgb + reflected * amount, out.color.a);
     }
-    reflected /= 5.0;
-
-    let amount = params.x * 0.65 * mix(0.25, 1.0, puddle) * clamp(fresnel * 5.0, 0.12, 1.0) * mix(0.7, 1.0, wet);
-    out.color = vec4<f32>(out.color.rgb + reflected * amount, out.color.a);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
 }
