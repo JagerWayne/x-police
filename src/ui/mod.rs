@@ -72,6 +72,12 @@ struct HudRoot;
 struct WorldBox(usize);
 #[derive(Component)]
 struct LeadMarker;
+/// Target lock: a ring on the locked contact, or an arrow at the screen edge when it is off screen.
+#[derive(Component, Clone, Copy, PartialEq)]
+enum LockHud {
+    Ring,
+    Arrow,
+}
 #[derive(Component)]
 struct ReticleNode;
 #[derive(Component)]
@@ -117,7 +123,7 @@ impl Plugin for UiPlugin {
             .add_systems(Startup, setup)
             .add_systems(
                 Update,
-                (settings_overlay, visibility, banner, texts, gauges, markers, damage_arcs, screen_material, sensor_beam),
+                (settings_overlay, visibility, banner, texts, gauges, markers, lock_hud, damage_arcs, screen_material, sensor_beam),
             );
     }
 }
@@ -327,6 +333,19 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
             BorderColor::all(AMBER),
             Visibility::Hidden,
         ));
+        hud.spawn((
+            LockHud::Ring,
+            Node { border: UiRect::all(px(2)), border_radius: BorderRadius::MAX, ..absolute(px(0), px(0), px(40), px(40)) },
+            BorderColor::all(ACCENT),
+            Visibility::Hidden,
+        ));
+        hud.spawn((
+            LockHud::Arrow,
+            Node { border: UiRect { top: px(3), right: px(3), ..default() }, ..absolute(px(0), px(0), px(16), px(16)) },
+            BorderColor::all(ACCENT),
+            UiTransform::IDENTITY,
+            Visibility::Hidden,
+        ));
         for i in 0..BOXES {
             hud.spawn((
                 WorldBox(i),
@@ -498,7 +517,7 @@ fn banner(
     let (message, color) = match state.get() {
         GameState::GameOver if burning => (String::new(), RED),
         GameState::Menu if phone => (
-            "X - P O L I C E\nSector 9 airborne patrol\n\nTAP TO START\n\nLeft: float the stick to fly      Drag anywhere else: aim\nHold FIRE or SCAN (drag them to aim too)      Right slider: climb and dive".to_string(),
+            "X - P O L I C E\nSector 9 airborne patrol\n\nTAP TO START\n\nLeft stick: forward, back, strafe      Right stick: turn 360 and pitch\nLeft slider: climb and dive      FIRE, SCAN, LOCK, SIREN on the right\nPAUSE, then AIM: STICKS or AIM: DRAG (drag to aim anywhere)".to_string(),
             GREEN,
         ),
         GameState::Briefing if phone => (
@@ -512,7 +531,7 @@ fn banner(
         ),
         GameState::GameOver if phone => (format!("PATROL FAILED\n\n{}\n\nTAP to retry", mission.failure), RED),
         GameState::Menu => (
-            "X - P O L I C E\nSector 9 airborne patrol\n\nPress ENTER (pad A)\n\nWASD thrust    SPACE/E climb    CTRL/Q dive    SHIFT dash\nMouse aim    LMB fire    F / RMB scan    1-4 weapons    C camera\nV flight mode (coupled / decoupled)    X flares    ESC pause    P photo mode    F1 graphics".to_string(),
+            "X - P O L I C E\nSector 9 airborne patrol\n\nPress ENTER (pad A)\n\nWASD thrust    SPACE/E climb    CTRL/Q dive    SHIFT dash\nMouse aim    LMB fire    F / RMB scan    1-4 weapons    C camera\nV flight mode (coupled / decoupled)    X flares    ESC pause    P photo mode    F1 graphics\nT target lock    N police siren on/off".to_string(),
             GREEN,
         ),
         GameState::Briefing => (
@@ -581,7 +600,8 @@ fn texts(
         ("", AMBER)
     };
     let warning = if (time.elapsed_secs() * 6.0) as u32 % 2 == 0 { warning.to_string() } else { String::new() };
-    let subject = arsenal.scanning.or(arsenal.lock.map(|l| l.0)).or(arsenal.focus);
+    let subject = arsenal.scanning.or(arsenal.lock.map(|l| l.0)).or(arsenal.tracked).or(arsenal.focus);
+    let lock = if arsenal.engaged { "  LOCK" } else { "" };
     let (preview, preview_color) = match subject.and_then(|e| targets.get(e).ok()) {
         Some((transform, target)) => {
             let scanning = arsenal.scanning.is_some() && !target.scanned;
@@ -594,7 +614,7 @@ fn texts(
             let health = (target.hp + target.shield) / target.max;
             (
                 format!(
-                    "TARGET  {:?}  {status}\nRANGE {:.0}m  ARMOR {}",
+                    "TARGET  {:?}  {status}{lock}\nRANGE {:.0}m  ARMOR {}",
                     target.kind,
                     transform.translation.distance(ship.translation),
                     bar(health)
@@ -602,6 +622,7 @@ fn texts(
                 color,
             )
         }
+        None if arsenal.engaged => ("LOCK  NO TARGET".into(), AMBER),
         None => ("NO TARGET".into(), GREEN),
     };
     let facts = mission.facts;
@@ -1104,6 +1125,52 @@ fn markers(
                 *visibility = Visibility::Inherited;
             }
             None => *visibility = Visibility::Hidden,
+        }
+    }
+}
+
+/// Target lock marker: a ring on the locked contact, or an arrow on the screen edge toward it.
+fn lock_hud(
+    scale: Res<UiScale>,
+    camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
+    arsenal: Res<Arsenal>,
+    targets: Query<&Transform, With<Target>>,
+    mut hud: Query<(&LockHud, &mut Node, &mut Visibility, &mut UiTransform)>,
+) {
+    let (camera, eye) = *camera;
+    let at = arsenal.tracked.filter(|_| arsenal.engaged).and_then(|e| targets.get(e).ok()).map(|t| t.translation);
+    let (Some(at), Some(view)) = (at, camera.logical_viewport_size().map(|v| v / scale.0)) else {
+        for (_, _, mut visibility, _) in &mut hud {
+            *visibility = Visibility::Hidden;
+        }
+        return;
+    };
+    // Camera-space offset: x right, y up, z forward (negative when behind the lens).
+    let offset = at - eye.translation();
+    let (x, y, z) = (offset.dot(*eye.right()), offset.dot(*eye.up()), offset.dot(*eye.forward()));
+    let on_screen = camera
+        .world_to_viewport(eye, at)
+        .ok()
+        .map(|p| p / scale.0)
+        .filter(|p| z > 0.0 && p.cmpge(Vec2::ZERO).all() && p.cmple(view).all());
+    for (kind, mut node, mut visibility, mut turn) in &mut hud {
+        match (kind, on_screen) {
+            (LockHud::Ring, Some(p)) => {
+                (node.left, node.top) = (px(p.x - 20.0), px(p.y - 20.0));
+                *visibility = Visibility::Inherited;
+            }
+            (LockHud::Arrow, None) => {
+                // Screen direction toward the contact; straight behind points down.
+                let dir = Vec2::new(x, -y).try_normalize().unwrap_or(Vec2::Y);
+                let half = view * 0.5 - Vec2::splat(24.0);
+                let reach = (half.x / dir.x.abs().max(1e-6)).min(half.y / dir.y.abs().max(1e-6));
+                let p = view * 0.5 + dir * reach;
+                (node.left, node.top) = (px(p.x - 8.0), px(p.y - 8.0));
+                // The node's corner points clockwise from north; aim it along `dir`.
+                turn.rotation = Rot2::radians(dir.x.atan2(-dir.y) - std::f32::consts::FRAC_PI_4);
+                *visibility = Visibility::Inherited;
+            }
+            _ => *visibility = Visibility::Hidden,
         }
     }
 }

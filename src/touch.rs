@@ -3,7 +3,8 @@
 //! input is merged into `Controls` after `read_controls` each frame.
 //!
 //! Layout (fractions of the screen; x of width, y of height): a floating movement stick on the
-//! left, aim by dragging anywhere else on the right, and a climb slider beside the fire group.
+//! left, a floating turn stick on the right (yaw and pitch rates), and a climb slider beside the
+//! left stick. Drag-to-aim on the right is an alternative, toggled on the pause screen.
 
 use bevy::{
     input::{
@@ -18,6 +19,7 @@ use std::f32::consts::{PI, TAU};
 
 use crate::{
     GameState,
+    audio::Siren,
     combat::{Arsenal, Weapon, countermeasures::Countermeasures},
     player::{Controls, Player, read_controls},
     tuning::FlightMode,
@@ -30,46 +32,65 @@ pub enum Btn {
     Pause,
     Resume,
     Restart,
+    Aim,
     Scan,
     Fire,
+    Lock,
     Dash,
     Weapon,
     Flare,
     Camera,
     Mode,
+    Siren,
 }
 
 /// Button centres (x of width, y of height) and diameter as a fraction of width. The fire
-/// group sits bottom-right, the menu keys along the top, and the stick owns the left.
-const BUTTONS: [(Btn, f32, f32, f32); 10] = [
-    (Btn::Fire, 0.885, 0.72, 0.115),
-    (Btn::Scan, 0.765, 0.83, 0.075),
+/// group sits bottom-right, the menu keys along the top, and the sticks own the left and right.
+const BUTTONS: [(Btn, f32, f32, f32); 13] = [
+    (Btn::Fire, 0.685, 0.78, 0.10),
+    (Btn::Scan, 0.675, 0.52, 0.065),
+    (Btn::Lock, 0.76, 0.42, 0.07),
     (Btn::Dash, 0.775, 0.58, 0.070),
     (Btn::Flare, 0.875, 0.46, 0.062),
     (Btn::Weapon, 0.955, 0.50, 0.062),
-    (Btn::Pause, 0.695, 0.085, 0.052),
-    (Btn::Camera, 0.760, 0.085, 0.052),
-    (Btn::Mode, 0.825, 0.085, 0.052),
+    (Btn::Pause, 0.665, 0.085, 0.052),
+    (Btn::Camera, 0.730, 0.085, 0.052),
+    (Btn::Mode, 0.795, 0.085, 0.052),
+    (Btn::Siren, 0.860, 0.085, 0.052),
     (Btn::Resume, 0.38, 0.70, 0.09),
     (Btn::Restart, 0.62, 0.70, 0.09),
+    (Btn::Aim, 0.5, 0.82, 0.12),
 ];
+
+/// Which stick a touch is driving: left moves the ship, right turns it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Side {
+    Left,
+    Right,
+}
 
 /// Touches left of this fraction of width, not on a button, start the movement stick.
 const STICK_SIDE: f32 = 0.45;
-/// Stick radius as a fraction of width, and where its ring rests when idle.
+/// Touches right of this fraction of width start the turn stick (in stick mode).
+const RIGHT_STICK_SIDE: f32 = 0.55;
+/// Stick radius as a fraction of width, and where each ring rests when idle.
 const STICK_RADIUS: f32 = 0.085;
 const STICK_HOME: Vec2 = Vec2::new(0.13, 0.72);
+const TURN_HOME: Vec2 = Vec2::new(0.83, 0.73);
 /// Stick deflection inside this fraction of the radius is ignored; the rest is rescaled.
 const STICK_DEAD: f32 = 0.15;
 /// Response curve: deflection^STICK_CURVE, so small pushes are gentle and full throw is full.
 const STICK_CURVE: f32 = 1.4;
+/// Turn stick rates at full deflection, radians per second: yaw (unlimited) and pitch.
+const TURN_RATE: f32 = 2.6;
+const PITCH_RATE: f32 = 1.5;
 
 /// Aim: radians of yaw per full screen width of drag; pitch runs at `PITCH_RATIO` of that.
 const AIM_RAD_PER_WIDTH: f32 = 5.5;
 const PITCH_RATIO: f32 = 0.7;
 
 /// Climb slider: track centre, width and height (of width and of height), and its dead zone.
-const SLIDER_X: f32 = 0.675;
+const SLIDER_X: f32 = 0.275;
 const SLIDER_Y: f32 = 0.72;
 const SLIDER_W: f32 = 0.055;
 const SLIDER_H: f32 = 0.40;
@@ -107,8 +128,8 @@ pub fn enabled() -> bool {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Role {
     /// Floating stick, anchored where the thumb landed.
-    Stick(Vec2),
-    /// Relative aim drag.
+    Stick(Side, Vec2),
+    /// Relative aim drag (drag-aim mode only).
     Look,
     Slider,
     Button(Btn),
@@ -127,6 +148,7 @@ struct Held {
 #[derive(Default)]
 struct TouchFrame {
     stick: Vec2,
+    turn: Vec2,
     climb: f32,
     look: Vec2,
     fire: bool,
@@ -142,6 +164,8 @@ struct TouchState {
     frame: TouchFrame,
     /// The climb knob as drawn: follows the thumb, then eases back to centre on release.
     knob: f32,
+    /// Right side aims by drag instead of the turn stick. Toggled on the pause screen.
+    aim_drag: bool,
 }
 
 #[derive(Component)]
@@ -153,11 +177,11 @@ struct TouchCaption(Btn);
 #[derive(Component)]
 struct SliderCaption;
 
-/// Stick ring and knob, and the climb slider's knob, which only move in the slider.
+/// Stick ring and knob for each side, and the climb slider's knob, which only moves in the slider.
 #[derive(Component, Clone, Copy)]
 enum Part {
-    Ring,
-    Knob,
+    Ring(Side),
+    Knob(Side),
     SliderKnob,
 }
 
@@ -167,7 +191,7 @@ struct FlightOnly;
 
 fn shown(btn: Btn, state: GameState) -> bool {
     match btn {
-        Btn::Resume | Btn::Restart => state == GameState::Paused,
+        Btn::Resume | Btn::Restart | Btn::Aim => state == GameState::Paused,
         _ => state == GameState::Playing,
     }
 }
@@ -213,6 +237,15 @@ pub fn climb_value(pos_y: f32, screen_h: f32) -> f32 {
 pub fn aim(delta: Vec2, screen_w: f32) -> Vec2 {
     let k = AIM_RAD_PER_WIDTH / screen_w;
     vec2(delta.x * k, delta.y * k * PITCH_RATIO)
+}
+
+/// Look change for one frame of the turn stick. Stick up is nose up, which is negative look.y.
+pub fn turn_look(turn: Vec2, dt: f32) -> Vec2 {
+    vec2(turn.x * TURN_RATE * dt, -turn.y * PITCH_RATE * dt)
+}
+
+fn has_stick(held: &[Held], side: Side) -> bool {
+    held.iter().any(|h| matches!(h.role, Role::Stick(s, _) if s == side))
 }
 
 fn touch_input(
@@ -261,12 +294,15 @@ fn touch_input(
         let pos = t.position();
         // Ids are reused by the OS: a role left under this id belongs to a finger that is gone.
         touch.held.retain(|h| h.id != t.id());
+        let flying = state == GameState::Playing;
         let role = match button_at(pos, screen, state) {
             Some(btn) => Role::Button(btn),
+            None if !flying => continue,
             // One finger each: a resting palm must not override the thumb already there.
-            None if state == GameState::Playing && on_slider(pos, screen) && !touch.held.iter().any(|h| h.role == Role::Slider) => Role::Slider,
-            None if state == GameState::Playing && pos.x < screen.x * STICK_SIDE && !touch.held.iter().any(|h| matches!(h.role, Role::Stick(_))) => Role::Stick(pos),
-            None if state == GameState::Playing => Role::Look,
+            None if on_slider(pos, screen) && !touch.held.iter().any(|h| h.role == Role::Slider) => Role::Slider,
+            None if pos.x < screen.x * STICK_SIDE && !has_stick(&touch.held, Side::Left) => Role::Stick(Side::Left, pos),
+            None if touch.aim_drag => Role::Look,
+            None if pos.x >= screen.x * RIGHT_STICK_SIDE && !has_stick(&touch.held, Side::Right) => Role::Stick(Side::Right, pos),
             None => continue,
         };
         touch.held.push(Held { id: t.id(), role, at: pos });
@@ -277,6 +313,9 @@ fn touch_input(
                 Btn::Flare => press(&mut keys, KeyCode::KeyX),
                 Btn::Camera => press(&mut keys, KeyCode::KeyC),
                 Btn::Mode => press(&mut keys, KeyCode::KeyV),
+                Btn::Lock => press(&mut keys, KeyCode::KeyT),
+                Btn::Siren => press(&mut keys, KeyCode::KeyN),
+                Btn::Aim => touch.aim_drag = !touch.aim_drag,
                 Btn::Dash => frame.dash = true,
                 Btn::Weapon => frame.cycle = true,
                 // Set on landing too, so a tap shorter than a frame still shoots.
@@ -292,7 +331,13 @@ fn touch_input(
         let delta = pos - h.at;
         h.at = pos;
         match h.role {
-            Role::Stick(origin) => frame.stick = stick_axes(origin, pos, screen.x * STICK_RADIUS),
+            Role::Stick(side, origin) => {
+                let axes = stick_axes(origin, pos, screen.x * STICK_RADIUS);
+                match side {
+                    Side::Left => frame.stick = axes,
+                    Side::Right => frame.turn = axes,
+                }
+            }
             Role::Slider => frame.climb = climb_value(pos.y, screen.y),
             Role::Look => frame.look += aim(delta, screen.x),
             Role::Button(btn) => {
@@ -326,10 +371,10 @@ fn press(keys: &mut ButtonInput<KeyCode>, key: KeyCode) {
     keys.release(key);
 }
 
-fn apply_touch(touch: Res<TouchState>, mut controls: ResMut<Controls>) {
+fn apply_touch(touch: Res<TouchState>, time: Res<Time>, mut controls: ResMut<Controls>) {
     let f = &touch.frame;
     controls.thrust = (controls.thrust + vec3(f.stick.x, f.climb, f.stick.y)).clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
-    controls.look += f.look;
+    controls.look += f.look + turn_look(f.turn, time.delta_secs());
     controls.boost |= f.dash;
     controls.fire |= f.fire;
     controls.fire_released |= f.fire_released;
@@ -364,6 +409,20 @@ fn disc(at: Vec2, side: f32) -> Node {
     }
 }
 
+/// A stick's ring centre and knob position (pixels): the anchor and the thumb, or home when idle.
+fn stick_pose(touch: &TouchState, side: Side, screen: Vec2) -> (Vec2, Vec2) {
+    let home = (if side == Side::Left { STICK_HOME } else { TURN_HOME }) * screen;
+    let (origin, finger) = touch
+        .held
+        .iter()
+        .find_map(|h| match h.role {
+            Role::Stick(s, origin) if s == side => Some((origin, h.at)),
+            _ => None,
+        })
+        .unwrap_or((home, home));
+    (origin, origin + (finger - origin).clamp_length_max(screen.x * STICK_RADIUS))
+}
+
 fn draw_stick(
     state: Res<State<GameState>>,
     time: Res<Time>,
@@ -373,20 +432,17 @@ fn draw_stick(
     mut visible: Query<&mut Visibility, With<FlightOnly>>,
 ) {
     let screen = Vec2::new(window.width(), window.height());
-    let stick = touch.held.iter().find_map(|h| match h.role {
-        Role::Stick(origin) => Some((origin, h.at)),
-        _ => None,
-    });
-    let (origin, finger) = stick.unwrap_or((STICK_HOME * screen, STICK_HOME * screen));
-    let knob = origin + (finger - origin).clamp_length_max(screen.x * STICK_RADIUS);
+    // Indexed by `Side as usize`: left, then right.
+    let poses = [Side::Left, Side::Right].map(|side| stick_pose(&touch, side, screen));
 
     let slider_held = touch.held.iter().any(|h| h.role == Role::Slider);
     touch.knob = if slider_held { touch.frame.climb } else { touch.knob * (-time.delta_secs() * 12.0).exp() };
 
     for (part, mut node) in &mut parts {
-        match part {
-            Part::Ring | Part::Knob => {
-                let at = if matches!(part, Part::Knob) { knob } else { origin } / screen;
+        match *part {
+            Part::Ring(side) | Part::Knob(side) => {
+                let (origin, knob) = poses[side as usize];
+                let at = if matches!(part, Part::Knob(_)) { knob } else { origin } / screen;
                 (node.left, node.top) = (percent(at.x * 100.0), percent(at.y * 100.0));
             }
             Part::SliderKnob => node.top = percent((0.5 - touch.knob * 0.5) * 100.0),
@@ -459,6 +515,27 @@ fn draw_icon(c: &mut Canvas, btn: Btn) {
             c.arc(m + vec2(-5.0, 0.0), Vec2::splat(7.0), 0.0, TAU, ICON);
             c.arc(m + vec2(5.0, 0.0), Vec2::splat(7.0), 0.0, TAU, ICON);
         }
+        Btn::Lock => {
+            // Target brackets around a centre dot.
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let corner = m + vec2(sx * 10.0, sy * 10.0);
+                c.line(corner, corner + vec2(-sx * 5.0, 0.0), ICON);
+                c.line(corner, corner + vec2(0.0, -sy * 5.0), ICON);
+            }
+            c.disc(m, 2.0, ICON);
+        }
+        Btn::Siren => {
+            // A beacon dome on a base, with two waves above it.
+            c.arc(m + vec2(0.0, 4.0), Vec2::splat(8.0), PI, TAU, ICON);
+            c.line(m + vec2(-9.0, 4.0), m + vec2(9.0, 4.0), ICON);
+            c.arc(m + vec2(0.0, 4.0), Vec2::splat(13.0), PI * 1.2, PI * 1.8, ICON);
+            c.arc(m + vec2(0.0, 4.0), Vec2::splat(18.0), PI * 1.25, PI * 1.75, ICON);
+        }
+        Btn::Aim => {
+            // A stick in its gate: a ring with the knob pushed to one side.
+            c.arc(m, Vec2::splat(11.0), 0.0, TAU, ICON);
+            c.disc(m + vec2(4.0, -4.0), 3.0, ICON);
+        }
         Btn::Resume => {
             // Filled play triangle: lines between points on two edges sweep the whole shape.
             let (a, b, t) = (m + vec2(-5.0, -8.0), m + vec2(-5.0, 8.0), m + vec2(8.0, 0.0));
@@ -477,15 +554,18 @@ fn draw_icon(c: &mut Canvas, btn: Btn) {
     }
 }
 
-fn caption(btn: Btn, ship: &Player, arsenal: &Arsenal, counter: &Countermeasures, flight: &FlightMode) -> String {
+fn caption(btn: Btn, ship: &Player, arsenal: &Arsenal, counter: &Countermeasures, flight: &FlightMode, siren: &Siren, aim_drag: bool) -> String {
     let ready = |left: f32| if left > 0.0 { format!("{left:.1}s") } else { "READY".into() };
     match btn {
         Btn::Fire => "FIRE".into(),
         Btn::Scan => "SCAN".into(),
+        Btn::Lock => "LOCK".into(),
         Btn::Pause => "PAUSE".into(),
         Btn::Camera => "CAM".into(),
         Btn::Resume => "RESUME".into(),
         Btn::Restart => "RESTART".into(),
+        Btn::Aim => (if aim_drag { "AIM: DRAG" } else { "AIM: STICKS" }).into(),
+        Btn::Siren => (if siren.on { "SIREN ON" } else { "SIREN OFF" }).into(),
         Btn::Dash => ready(ship.boost_cooldown),
         Btn::Flare => ready(counter.flare_cooldown),
         Btn::Weapon => {
@@ -511,12 +591,14 @@ fn captions(
     arsenal: Res<Arsenal>,
     counter: Res<Countermeasures>,
     flight: Res<FlightMode>,
+    siren: Res<Siren>,
+    touch: Res<TouchState>,
     mut buttons: Query<(&TouchCaption, &mut Text)>,
     mut slider: Query<&mut Text, (With<SliderCaption>, Without<TouchCaption>)>,
 ) {
     let Ok((transform, player)) = ship.single() else { return };
     for (TouchCaption(btn), mut text) in &mut buttons {
-        let value = caption(*btn, player, &arsenal, &counter, &flight);
+        let value = caption(*btn, player, &arsenal, &counter, &flight, &siren, touch.aim_drag);
         if text.0 != value {
             text.0 = value;
         }
@@ -552,16 +634,19 @@ fn spawn_overlay(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     commands
         .spawn(Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), ..default() })
         .with_children(|root| {
-            // Stick ring, then its knob.
-            for (part, side) in [(Part::Ring, STICK_RADIUS * 2.0), (Part::Knob, 0.06)] {
-                root.spawn((
-                    part,
-                    FlightOnly,
-                    Visibility::Hidden,
-                    disc(STICK_HOME, side),
-                    BackgroundColor(Color::srgba(0.3, 1.0, 0.7, if matches!(part, Part::Knob) { 0.35 } else { 0.08 })),
-                    BorderColor::all(Color::srgba(0.3, 1.0, 0.7, 0.5)),
-                ));
+            // Each stick's ring, then its knob.
+            for side in [Side::Left, Side::Right] {
+                let home = if side == Side::Left { STICK_HOME } else { TURN_HOME };
+                for (part, size) in [(Part::Ring(side), STICK_RADIUS * 2.0), (Part::Knob(side), 0.06)] {
+                    root.spawn((
+                        part,
+                        FlightOnly,
+                        Visibility::Hidden,
+                        disc(home, size),
+                        BackgroundColor(Color::srgba(0.3, 1.0, 0.7, if matches!(part, Part::Knob(_)) { 0.35 } else { 0.08 })),
+                        BorderColor::all(Color::srgba(0.3, 1.0, 0.7, 0.5)),
+                    ));
+                }
             }
 
             for (btn, cx, cy, side) in BUTTONS {
@@ -697,14 +782,23 @@ mod tests {
 
     #[test]
     fn buttons_hit_in_their_circle_only() {
-        let fire = vec2(0.885 * PHONE.x, 0.72 * PHONE.y);
+        let fire = vec2(0.685 * PHONE.x, 0.78 * PHONE.y);
         assert_eq!(button_at(fire, PHONE, GameState::Playing), Some(Btn::Fire));
         assert_eq!(button_at(fire, PHONE, GameState::Paused), None);
         // The corner of the bounding square is outside the circle.
-        let r = 0.115 * PHONE.x / 2.0;
+        let r = 0.10 * PHONE.x / 2.0;
         assert_eq!(button_at(fire + Vec2::splat(r * 0.95), PHONE, GameState::Playing), None);
         assert_eq!(button_at(vec2(10.0, 10.0), PHONE, GameState::Playing), None);
         assert_eq!(button_at(vec2(0.38 * PHONE.x, 0.70 * PHONE.y), PHONE, GameState::Paused), Some(Btn::Resume));
+    }
+
+    #[test]
+    fn turn_stick_yaws_right_and_pitches_nose_up() {
+        // Full right is positive look.x (turns right, as the mouse does), at 2.6 rad/s.
+        assert!((turn_look(vec2(1.0, 0.0), 0.5).x - TURN_RATE * 0.5).abs() < 1e-5);
+        // Stick up is negative look.y, which pitches the nose up.
+        assert!((turn_look(vec2(0.0, 1.0), 0.1).y + PITCH_RATE * 0.1).abs() < 1e-5);
+        assert_eq!(turn_look(Vec2::ZERO, 0.1), Vec2::ZERO);
     }
 
     #[test]
@@ -716,6 +810,13 @@ mod tests {
                     let ((ca, ra), (cb, rb)) = (px_of(a), px_of(b));
                     assert!((ca - cb).length() > ra + rb, "{:?} overlaps {:?}", a.0, b.0);
                 }
+            }
+        }
+        // Neither stick's home lies under a flight button, and the turn stick's home is clear of them.
+        for home in [STICK_HOME, TURN_HOME] {
+            for &(btn, x, y, d) in BUTTONS.iter().filter(|b| shown(b.0, GameState::Playing)) {
+                let centre = vec2(x * PHONE.x, y * PHONE.y);
+                assert!((centre - home * PHONE).length() > d * PHONE.x / 2.0, "{btn:?} covers a stick home");
             }
         }
         // The climb slider track stays clear of every flight button.

@@ -78,6 +78,12 @@ fn rumble(k: f32) -> impl FnMut() -> f32 {
 #[derive(Resource)]
 struct Sounds(Vec<Handle<AudioSource>>);
 
+/// The police siren loop. Starts off; `N` toggles it.
+#[derive(Resource, Default)]
+pub struct Siren {
+    pub on: bool,
+}
+
 #[derive(Component, Clone, Copy, PartialEq)]
 enum Loop {
     Engine,
@@ -134,7 +140,8 @@ impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<Sfx>()
             .add_systems(Startup, setup)
-            .add_systems(Update, (play, mix));
+            .init_resource::<Siren>()
+            .add_systems(Update, (play, mix, toggle_siren));
     }
 }
 
@@ -197,6 +204,12 @@ fn setup(mut commands: Commands, mut sources: ResMut<Assets<AudioSource>>) {
     commands.insert_resource(Sounds(shots));
 }
 
+fn toggle_siren(keys: Res<ButtonInput<KeyCode>>, mut siren: ResMut<Siren>) {
+    if keys.just_pressed(KeyCode::KeyN) {
+        siren.on = !siren.on;
+    }
+}
+
 fn play(mut commands: Commands, mut requests: MessageReader<Sfx>, sounds: Res<Sounds>) {
     let mut played = Vec::new();
     for &sfx in requests.read() {
@@ -222,6 +235,7 @@ fn mix(
     time: Res<Time>,
     arsenal: Res<Arsenal>,
     colliders: Res<Colliders>,
+    siren_switch: Res<Siren>,
     ship: Query<(&Transform, &Player)>,
     targets: Query<(&Transform, &Target)>,
     mut engine: Local<EngineState>,
@@ -262,7 +276,7 @@ fn mix(
             Loop::Engine => (engine_volume, engine_pitch),
             Loop::EngineBright => (engine_volume * engine_bright * 0.6, engine_pitch),
             Loop::Rain => (0.12, 1.0),
-            Loop::Siren => (siren, 1.0),
+            Loop::Siren => (if siren_switch.on { siren } else { 0.0 }, 1.0),
             // The beep quickens as the lock closes, then stays high.
             Loop::Lock => match arsenal.lock.filter(|_| locking) {
                 Some((_, held)) if held >= LOCK_TIME => (0.45, 3.5),

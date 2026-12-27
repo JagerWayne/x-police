@@ -5,6 +5,7 @@ pub mod fx;
 pub mod volatile;
 
 use bevy::{light::NotShadowCaster, prelude::*};
+use std::f32::consts::{PI, TAU};
 
 use crate::{
     Flight, GameState, MissionEntity,
@@ -21,6 +22,10 @@ pub const SCAN_TIME: f32 = 1.2;
 pub const EMP_RADIUS: f32 = 75.0;
 /// Reticle range when no focused contact gives a lead solution.
 pub const LEAD_RANGE: f32 = 150.0;
+/// Reach of the target lock, in metres.
+pub const LOCK_RANGE: f32 = 400.0;
+/// Most the locked nose can turn per second, in radians.
+const TRACK_RATE: f32 = 2.2;
 
 /// Time for a bolt of `speed` to meet a target at offset `d` moving at `v` (both relative to
 /// the shooter): the smallest positive root of |d + v t| = speed t. `None` if it cannot connect.
@@ -67,6 +72,34 @@ pub fn aim_point(ship: &Transform, player_velocity: Vec3, focus: Option<(Vec3, V
         .and_then(|(at, v)| lead_point(muzzle, player_velocity, at, v))
         .map_or(LEAD_RANGE, |p| p.distance(muzzle).clamp(10.0, 400.0));
     muzzle + *ship.forward() * range
+}
+
+/// Target lock priority: 0 for hostiles (raiders, carrier, illegal scanned truck), 1 for
+/// unscanned marked trucks, `None` for anything the lock never takes.
+pub fn lock_priority(kind: Kind, scanned: bool, illegal: bool) -> Option<u8> {
+    match kind {
+        Kind::Raider | Kind::Carrier => Some(0),
+        Kind::Truck if !scanned => Some(1),
+        Kind::Truck if illegal => Some(0),
+        _ => None,
+    }
+}
+
+/// Best lock among `(id, priority, range, angle off the nose)`: the lowest priority, then the
+/// contact nearest the nose, out to `LOCK_RANGE`.
+pub fn choose_lock<T: Copy>(candidates: impl IntoIterator<Item = (T, Option<u8>, f32, f32)>) -> Option<T> {
+    candidates
+        .into_iter()
+        .filter_map(|(id, priority, range, off)| {
+            let priority = priority?;
+            (range <= LOCK_RANGE).then_some((priority, off, id))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+        .map(|(_, _, id)| id)
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    (a + PI).rem_euclid(TAU) - PI
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -169,6 +202,9 @@ pub struct Arsenal {
     pub lock: Option<(Entity, f32)>,
     /// Target under the reticle.
     pub focus: Option<Entity>,
+    /// Target lock is on; `tracked` is the contact the nose is turned onto.
+    pub engaged: bool,
+    pub tracked: Option<Entity>,
     pub scan: f32,
     pub scanning: Option<Entity>,
     muzzle: f32,
@@ -186,6 +222,8 @@ impl Default for Arsenal {
             cooldown: 0.0,
             lock: None,
             focus: None,
+            engaged: false,
+            tracked: None,
             scan: 0.0,
             scanning: None,
             muzzle: 1.0,
@@ -251,6 +289,7 @@ impl Plugin for CombatPlugin {
             .init_resource::<Arsenal>()
             .add_message::<Destroyed>()
             .add_systems(OnEnter(GameState::Briefing), |mut a: ResMut<Arsenal>| *a = Arsenal::default())
+            .add_systems(Update, track.before(player::fly).in_set(Flight::Simulate))
             .add_systems(Update, (select_weapon, sensors, fire).chain().in_set(Flight::Simulate).after(player::fly))
             .add_systems(Update, (projectiles, deaths).chain().in_set(Flight::Camera));
     }
@@ -262,6 +301,67 @@ fn select_weapon(controls: Res<Controls>, mut arsenal: ResMut<Arsenal>, mut sfx:
     arsenal.selected = Weapon::ALL[if slot == usize::MAX { (current + 1) % 4 } else { slot.min(3) }];
     arsenal.lock = None;
     sfx.write(Sfx::Select);
+}
+
+/// Target lock (T toggles). Picks a contact, then turns the nose so the guns' lead point sits
+/// on it, rate-limited. Runs before `player::fly`, which applies the yaw and pitch set here.
+fn track(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut controls: ResMut<Controls>,
+    mut arsenal: ResMut<Arsenal>,
+    mut sfx: MessageWriter<Sfx>,
+    ship: Single<(&Transform, &mut Player)>,
+    targets: Query<(Entity, &Transform, &Target, Has<fx::Dying>), Without<Player>>,
+) {
+    let (transform, mut player) = ship.into_inner();
+    if keys.just_pressed(KeyCode::KeyT) {
+        arsenal.engaged = !arsenal.engaged;
+        sfx.write(Sfx::Select);
+    }
+    if !arsenal.engaged {
+        arsenal.tracked = None;
+        return;
+    }
+    // Reach and priority are checked on every frame, so a dead, far or legal contact drops out.
+    let rank = |entity: Entity| {
+        let (_, at, target, dying) = targets.get(entity).ok()?;
+        let near = !dying && at.translation.distance(transform.translation) <= LOCK_RANGE;
+        lock_priority(target.kind, target.scanned, target.illegal).filter(|_| near)
+    };
+    let forward = *transform.forward();
+    let best = choose_lock(targets.iter().map(|(entity, at, target, dying)| {
+        let priority = if dying { None } else { lock_priority(target.kind, target.scanned, target.illegal) };
+        let to = at.translation - transform.translation;
+        (entity, priority, to.length(), forward.angle_between(to))
+    }));
+    // Hold the current contact unless it is gone, or a hostile turns up while on a truck.
+    let held = arsenal.tracked.and_then(rank);
+    if held.is_none() || best.and_then(rank) < held {
+        arsenal.tracked = best;
+    }
+    let Some((at, target)) = arsenal.tracked.and_then(|e| targets.get(e).ok()).map(|(_, at, t, _)| (at.translation, t.velocity)) else {
+        return;
+    };
+    // Manual look is ignored while locked: the lock wins, T releases.
+    controls.look = Vec2::ZERO;
+    let muzzle = muzzle_centre(transform);
+    let aim = lead_point(muzzle, player.velocity, at, target).unwrap_or(at);
+    let dir = (aim - muzzle).normalize_or_zero();
+    if dir == Vec3::ZERO {
+        return;
+    }
+    // Inverse of the forward vector `player::fly` builds from yaw and pitch.
+    let (want_yaw, want_pitch) = ((-dir.x).atan2(-dir.z), dir.y.clamp(-1.0, 1.0).asin());
+    let dt = time.delta_secs().min(0.05);
+    let limit = TRACK_RATE * dt;
+    // A share of the error per frame, never more than all of it, so the nose settles.
+    let gain = (12.0 * dt).min(1.0);
+    // Almost straight above or below, the bearing swings wildly: leave the yaw alone.
+    if dir.xz().length() > 0.2 {
+        player.yaw += (wrap_angle(want_yaw - player.yaw) * gain).clamp(-limit, limit);
+    }
+    player.pitch += ((want_pitch - player.pitch) * gain).clamp(-limit, limit);
 }
 
 /// True when no building stands between the two points.
@@ -587,6 +687,36 @@ mod tests {
         assert_eq!((target.shield, target.hp), (0.0, 25.0));
         assert!(target.damage(25.0));
         assert!(!target.damage(25.0));
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn lock_takes_hostiles_before_trucks_and_nearest_the_nose() {
+        assert_eq!(lock_priority(Kind::Raider, false, false), Some(0));
+        assert_eq!(lock_priority(Kind::Carrier, true, false), Some(0));
+        assert_eq!(lock_priority(Kind::Truck, false, false), Some(1));
+        assert_eq!(lock_priority(Kind::Truck, true, true), Some(0));
+        assert_eq!(lock_priority(Kind::Truck, true, false), None);
+        assert_eq!(lock_priority(Kind::Civilian, false, false), None);
+        assert_eq!(lock_priority(Kind::Police, false, false), None);
+
+        // A hostile far off the nose beats an unscanned truck dead ahead.
+        assert_eq!(choose_lock([(1u32, Some(1), 100.0, 0.0), (2, Some(0), 300.0, 0.3)]), Some(2));
+        // Among hostiles, the one nearest the nose wins.
+        assert_eq!(choose_lock([(1u32, Some(0), 100.0, 0.2), (2, Some(0), 300.0, 0.05)]), Some(2));
+        // Nothing lockable, or everything out of reach, gives no lock.
+        assert_eq!(choose_lock([(1u32, None, 50.0, 0.0), (2, Some(0), LOCK_RANGE + 1.0, 0.0)]), None);
+        assert_eq!(choose_lock(std::iter::empty::<(u32, Option<u8>, f32, f32)>()), None);
+    }
+
+    #[test]
+    fn wrap_takes_the_short_way_round() {
+        assert!((wrap_angle(PI + 0.1) - (-PI + 0.1)).abs() < 1e-5);
+        assert!((wrap_angle(0.5) - 0.5).abs() < 1e-6);
     }
 }
 
