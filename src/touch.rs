@@ -1,6 +1,9 @@
 //! Touch controls for Android, or desktop with XP_TOUCH set. Touches only write into the
 //! existing seams: one-shot actions press the same keys the keyboard uses, and flight
 //! input is merged into `Controls` after `read_controls` each frame.
+//!
+//! Layout (fractions of the screen; x of width, y of height): a floating movement stick on the
+//! left, aim by dragging anywhere else on the right, and a climb slider beside the fire group.
 
 use bevy::{
     input::{
@@ -9,12 +12,16 @@ use bevy::{
     },
     prelude::*,
     text::FontSize,
-    window::PrimaryWindow,
+    window::{AppLifecycle, PrimaryWindow, WindowFocused},
 };
+use std::f32::consts::{PI, TAU};
 
 use crate::{
     GameState,
-    player::{Controls, read_controls},
+    combat::{Arsenal, Weapon, countermeasures::Countermeasures},
+    player::{Controls, Player, read_controls},
+    tuning::FlightMode,
+    ui::canvas::Canvas,
     update::UpdateBanner,
 };
 
@@ -23,8 +30,6 @@ pub enum Btn {
     Pause,
     Resume,
     Restart,
-    Climb,
-    Dive,
     Scan,
     Fire,
     Dash,
@@ -34,31 +39,51 @@ pub enum Btn {
     Mode,
 }
 
-/// Button centres as fractions of the screen (x of width, y of height) and side as a fraction of
-/// width. Laid out for a 20:9 phone: menu keys along the top, the right thumb bottom-right, and
-/// the left half free for the stick.
-const BUTTONS: [(Btn, f32, f32, f32, &str); 12] = [
-    (Btn::Pause, 0.690, 0.085, 0.058, "PAUSE"),
-    (Btn::Camera, 0.765, 0.085, 0.058, "CAM"),
-    (Btn::Mode, 0.840, 0.085, 0.058, "MODE"),
-    (Btn::Resume, 0.300, 0.700, 0.100, "RESUME"),
-    (Btn::Restart, 0.700, 0.700, 0.100, "RESTART"),
-    (Btn::Climb, 0.675, 0.640, 0.072, "UP"),
-    (Btn::Dive, 0.675, 0.860, 0.072, "DOWN"),
-    (Btn::Dash, 0.765, 0.610, 0.080, "DASH"),
-    (Btn::Scan, 0.770, 0.850, 0.085, "SCAN"),
-    (Btn::Flare, 0.860, 0.455, 0.070, "FLARE"),
-    (Btn::Weapon, 0.945, 0.455, 0.070, "WPN"),
-    (Btn::Fire, 0.900, 0.750, 0.130, "FIRE"),
+/// Button centres (x of width, y of height) and diameter as a fraction of width. The fire
+/// group sits bottom-right, the menu keys along the top, and the stick owns the left.
+const BUTTONS: [(Btn, f32, f32, f32); 10] = [
+    (Btn::Fire, 0.885, 0.72, 0.115),
+    (Btn::Scan, 0.765, 0.83, 0.075),
+    (Btn::Dash, 0.775, 0.58, 0.070),
+    (Btn::Flare, 0.875, 0.46, 0.062),
+    (Btn::Weapon, 0.955, 0.50, 0.062),
+    (Btn::Pause, 0.695, 0.085, 0.052),
+    (Btn::Camera, 0.760, 0.085, 0.052),
+    (Btn::Mode, 0.825, 0.085, 0.052),
+    (Btn::Resume, 0.38, 0.70, 0.09),
+    (Btn::Restart, 0.62, 0.70, 0.09),
 ];
 
-/// Where the stick rests until a thumb lands, as screen fractions.
+/// Touches left of this fraction of width, not on a button, start the movement stick.
+const STICK_SIDE: f32 = 0.45;
+/// Stick radius as a fraction of width, and where its ring rests when idle.
+const STICK_RADIUS: f32 = 0.085;
 const STICK_HOME: Vec2 = Vec2::new(0.13, 0.72);
+/// Stick deflection inside this fraction of the radius is ignored; the rest is rescaled.
+const STICK_DEAD: f32 = 0.15;
+/// Response curve: deflection^STICK_CURVE, so small pushes are gentle and full throw is full.
+const STICK_CURVE: f32 = 1.4;
+
+/// Aim: radians of yaw per full screen width of drag; pitch runs at `PITCH_RATIO` of that.
+const AIM_RAD_PER_WIDTH: f32 = 5.5;
+const PITCH_RATIO: f32 = 0.7;
+
+/// Climb slider: track centre, width and height (of width and of height), and its dead zone.
+const SLIDER_X: f32 = 0.675;
+const SLIDER_Y: f32 = 0.72;
+const SLIDER_W: f32 = 0.055;
+const SLIDER_H: f32 = 0.40;
+const SLIDER_DEAD: f32 = 0.2;
+/// Knob diameter as a fraction of width.
+const SLIDER_KNOB: f32 = 0.065;
+
 /// UI units of screen height on a phone; the HUD is designed in these.
 const PHONE_HEIGHT: f32 = 560.0;
 
-const LOOK_SENSITIVITY: f32 = 0.0035;
-const STICK_RADIUS: f32 = 0.085;
+/// Buttons take touches slightly outside their drawn circle, nearest centre first.
+const HIT_SLOP: f32 = 1.15;
+
+const ICON: [u8; 4] = [150, 255, 200, 255];
 
 pub struct TouchPlugin;
 
@@ -69,7 +94,7 @@ impl Plugin for TouchPlugin {
         }
         app.init_resource::<TouchState>()
             .add_systems(Startup, spawn_overlay)
-            .add_systems(Update, (show_buttons, fit_ui, draw_stick, apply_touch.after(read_controls)))
+            .add_systems(Update, (show_buttons, style_buttons, captions, draw_stick, fit_ui, apply_touch.after(read_controls).before(crate::Flight::Simulate)))
             .add_systems(PreUpdate, touch_input.after(bevy::input::InputSystems));
     }
 }
@@ -79,12 +104,23 @@ pub fn enabled() -> bool {
     cfg!(target_os = "android") || std::env::var_os("XP_TOUCH").is_some()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Role {
     /// Floating stick, anchored where the thumb landed.
     Stick(Vec2),
+    /// Relative aim drag.
     Look,
+    Slider,
     Button(Btn),
+}
+
+/// A touch that has claimed a role. `at` is where it was last seen, so each frame's drag is
+/// the difference from that, not Bevy's `Touch::delta`, which repeats on frames without input.
+#[derive(Clone, Copy)]
+struct Held {
+    id: u64,
+    role: Role,
+    at: Vec2,
 }
 
 /// This frame's touch intent, merged into `Controls` by `apply_touch`.
@@ -102,16 +138,32 @@ struct TouchFrame {
 
 #[derive(Resource, Default)]
 struct TouchState {
-    roles: Vec<(u64, Role)>,
+    held: Vec<Held>,
     frame: TouchFrame,
+    /// The climb knob as drawn: follows the thumb, then eases back to centre on release.
+    knob: f32,
 }
 
 #[derive(Component)]
 struct TouchButton(Btn);
 
-/// The stick's ring (false) and its knob (true).
 #[derive(Component)]
-struct StickPart(bool);
+struct TouchCaption(Btn);
+
+#[derive(Component)]
+struct SliderCaption;
+
+/// Stick ring and knob, and the climb slider's knob, which only move in the slider.
+#[derive(Component, Clone, Copy)]
+enum Part {
+    Ring,
+    Knob,
+    SliderKnob,
+}
+
+/// Parts shown only while flying.
+#[derive(Component)]
+struct FlightOnly;
 
 fn shown(btn: Btn, state: GameState) -> bool {
     match btn {
@@ -120,26 +172,56 @@ fn shown(btn: Btn, state: GameState) -> bool {
     }
 }
 
-/// The button under `pos` (logical window pixels) that is visible in `state`.
+/// The visible button under `pos` (logical window pixels), nearest centre first.
 fn button_at(pos: Vec2, screen: Vec2, state: GameState) -> Option<Btn> {
-    BUTTONS.iter().find_map(|&(btn, cx, cy, side, _)| {
-        let half = side * screen.x / 2.0;
-        (shown(btn, state) && (pos.x - cx * screen.x).abs() <= half && (pos.y - cy * screen.y).abs() <= half).then_some(btn)
-    })
+    BUTTONS
+        .iter()
+        .filter(|&&(btn, ..)| shown(btn, state))
+        .map(|&(btn, x, y, d)| (btn, (pos - vec2(x * screen.x, y * screen.y)).length() / (d * screen.x / 2.0)))
+        .filter(|&(_, reach)| reach <= HIT_SLOP)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(btn, _)| btn)
 }
 
-/// Stick deflection in -1..1 from the anchor, `radius` pixels to full deflection.
-/// Dragging up on screen gives +y (forward), dragging right gives +x.
+/// The climb slider takes touches in a column around it, so a thumb can grab it loosely.
+fn on_slider(pos: Vec2, screen: Vec2) -> bool {
+    (pos.x - SLIDER_X * screen.x).abs() <= 0.045 * screen.x && (pos.y - SLIDER_Y * screen.y).abs() <= SLIDER_H * screen.y * 0.6
+}
+
+/// Stick deflection in -1..1 from the anchor, `radius` pixels to full deflection, with a scaled
+/// radial dead zone and a response curve. Dragging up on screen gives +y (forward), right gives +x.
 pub fn stick_axes(origin: Vec2, pos: Vec2, radius: f32) -> Vec2 {
     let d = (pos - origin) / radius;
-    Vec2::new(d.x, -d.y).clamp_length_max(1.0)
+    let len = d.length();
+    if len <= STICK_DEAD {
+        return Vec2::ZERO;
+    }
+    let mag = ((len - STICK_DEAD) / (1.0 - STICK_DEAD)).min(1.0).powf(STICK_CURVE);
+    let dir = d / len;
+    Vec2::new(dir.x, -dir.y) * mag
+}
+
+/// Climb from the finger's height on the slider: +1 at the top of the track, -1 at the bottom,
+/// zero inside the dead zone at the centre.
+pub fn climb_value(pos_y: f32, screen_h: f32) -> f32 {
+    let v = ((SLIDER_Y * screen_h - pos_y) / (SLIDER_H * screen_h / 2.0)).clamp(-1.0, 1.0);
+    let a = v.abs();
+    if a <= SLIDER_DEAD { 0.0 } else { v.signum() * (a - SLIDER_DEAD) / (1.0 - SLIDER_DEAD) }
+}
+
+/// Look change for a finger drag of `delta` pixels. Same signs as the mouse look.
+pub fn aim(delta: Vec2, screen_w: f32) -> Vec2 {
+    let k = AIM_RAD_PER_WIDTH / screen_w;
+    vec2(delta.x * k, delta.y * k * PITCH_RATIO)
 }
 
 fn touch_input(
-    touches: Res<Touches>,
+    mut touches: ResMut<Touches>,
     window: Single<&Window, With<PrimaryWindow>>,
     state: Res<State<GameState>>,
     mut keyboard: MessageReader<KeyboardInput>,
+    mut focus: MessageReader<WindowFocused>,
+    mut lifecycle: MessageReader<AppLifecycle>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut touch: ResMut<TouchState>,
     update_banner: Query<(), With<UpdateBanner>>,
@@ -147,6 +229,15 @@ fn touch_input(
     let screen = Vec2::new(window.width(), window.height());
     let state = *state.get();
     let mut frame = TouchFrame::default();
+
+    // Losing focus or suspend can drop the release events, which would leave touches stuck.
+    // The bitwise OR reads both readers every frame.
+    let lost = focus.read().any(|e| !e.focused)
+        | lifecycle.read().any(|e| matches!(e, AppLifecycle::WillSuspend | AppLifecycle::Suspended));
+    if lost {
+        touches.reset_all();
+        touch.held.clear();
+    }
 
     // Android Back pauses in flight (and resumes when paused), as Escape does on the keyboard.
     let back = keyboard
@@ -164,15 +255,21 @@ fn touch_input(
         press(&mut keys, KeyCode::Enter);
     }
 
+    release(&mut touch, &mut frame, |id| touches.just_released(id) || touches.just_canceled(id));
+
     for t in touches.iter_just_pressed() {
         let pos = t.position();
+        // Ids are reused by the OS: a role left under this id belongs to a finger that is gone.
+        touch.held.retain(|h| h.id != t.id());
         let role = match button_at(pos, screen, state) {
             Some(btn) => Role::Button(btn),
-            None if state == GameState::Playing && pos.x < screen.x * 0.5 => Role::Stick(pos),
+            // One finger each: a resting palm must not override the thumb already there.
+            None if state == GameState::Playing && on_slider(pos, screen) && !touch.held.iter().any(|h| h.role == Role::Slider) => Role::Slider,
+            None if state == GameState::Playing && pos.x < screen.x * STICK_SIDE && !touch.held.iter().any(|h| matches!(h.role, Role::Stick(_))) => Role::Stick(pos),
             None if state == GameState::Playing => Role::Look,
             None => continue,
         };
-        touch.roles.push((t.id(), role));
+        touch.held.push(Held { id: t.id(), role, at: pos });
         if let Role::Button(btn) = role {
             match btn {
                 Btn::Pause | Btn::Resume => press(&mut keys, KeyCode::Escape),
@@ -182,32 +279,45 @@ fn touch_input(
                 Btn::Mode => press(&mut keys, KeyCode::KeyV),
                 Btn::Dash => frame.dash = true,
                 Btn::Weapon => frame.cycle = true,
-                _ => {}
+                // Set on landing too, so a tap shorter than a frame still shoots.
+                Btn::Fire => frame.fire = true,
+                Btn::Scan => frame.scan = true,
             }
         }
     }
 
     for t in touches.iter() {
-        let Some((_, role)) = touch.roles.iter().find(|(id, _)| *id == t.id()) else { continue };
-        match *role {
-            Role::Stick(origin) => frame.stick = stick_axes(origin, t.position(), screen.x * STICK_RADIUS),
-            Role::Look => frame.look += t.delta() * LOOK_SENSITIVITY,
-            Role::Button(Btn::Fire) => frame.fire = true,
-            Role::Button(Btn::Scan) => frame.scan = true,
-            Role::Button(Btn::Climb) => frame.climb += 1.0,
-            Role::Button(Btn::Dive) => frame.climb -= 1.0,
-            Role::Button(_) => {}
+        let Some(h) = touch.held.iter_mut().find(|h| h.id == t.id()) else { continue };
+        let pos = t.position();
+        let delta = pos - h.at;
+        h.at = pos;
+        match h.role {
+            Role::Stick(origin) => frame.stick = stick_axes(origin, pos, screen.x * STICK_RADIUS),
+            Role::Slider => frame.climb = climb_value(pos.y, screen.y),
+            Role::Look => frame.look += aim(delta, screen.x),
+            Role::Button(btn) => {
+                // Fire and scan can also be dragged to aim while held.
+                if matches!(btn, Btn::Fire | Btn::Scan) {
+                    frame.look += aim(delta, screen.x);
+                }
+                frame.fire |= btn == Btn::Fire;
+                frame.scan |= btn == Btn::Scan;
+            }
         }
     }
 
-    let ended: Vec<u64> = touches.iter_just_released().chain(touches.iter_just_canceled()).map(|t| t.id()).collect();
-    for id in ended {
-        if let Some(pos) = touch.roles.iter().position(|(rid, _)| *rid == id) {
-            let (_, role) = touch.roles.swap_remove(pos);
-            frame.fire_released |= matches!(role, Role::Button(Btn::Fire));
-        }
-    }
+    // A tap that began and ended within one frame is no longer pressed.
+    release(&mut touch, &mut frame, |id| touches.get_pressed(id).is_none());
     touch.frame = frame;
+}
+
+/// Drops the held touches whose id is `gone`, noting a lifted fire button.
+fn release(touch: &mut TouchState, frame: &mut TouchFrame, gone: impl Fn(u64) -> bool) {
+    touch.held.retain(|h| {
+        let lifted = gone(h.id);
+        frame.fire_released |= lifted && h.role == Role::Button(Btn::Fire);
+        !lifted
+    });
 }
 
 /// Presses and releases in one frame: `just_pressed` survives until the next frame's input clear.
@@ -256,52 +366,282 @@ fn disc(at: Vec2, side: f32) -> Node {
 
 fn draw_stick(
     state: Res<State<GameState>>,
-    touches: Res<Touches>,
-    touch: Res<TouchState>,
+    time: Res<Time>,
     window: Single<&Window, With<PrimaryWindow>>,
-    mut parts: Query<(&StickPart, &mut Node, &mut Visibility)>,
+    mut touch: ResMut<TouchState>,
+    mut parts: Query<(&Part, &mut Node)>,
+    mut visible: Query<&mut Visibility, With<FlightOnly>>,
 ) {
     let screen = Vec2::new(window.width(), window.height());
-    let held = touch.roles.iter().find_map(|&(id, role)| match role {
-        Role::Stick(origin) => touches.get_pressed(id).map(|t| (origin, t.position())),
+    let stick = touch.held.iter().find_map(|h| match h.role {
+        Role::Stick(origin) => Some((origin, h.at)),
         _ => None,
     });
-    let (origin, finger) = held.unwrap_or((STICK_HOME * screen, STICK_HOME * screen));
+    let (origin, finger) = stick.unwrap_or((STICK_HOME * screen, STICK_HOME * screen));
     let knob = origin + (finger - origin).clamp_length_max(screen.x * STICK_RADIUS);
-    for (part, mut node, mut visibility) in &mut parts {
-        let at = if part.0 { knob } else { origin } / screen;
-        (node.left, node.top) = (percent(at.x * 100.0), percent(at.y * 100.0));
-        *visibility = if *state.get() == GameState::Playing { Visibility::Inherited } else { Visibility::Hidden };
+
+    let slider_held = touch.held.iter().any(|h| h.role == Role::Slider);
+    touch.knob = if slider_held { touch.frame.climb } else { touch.knob * (-time.delta_secs() * 12.0).exp() };
+
+    for (part, mut node) in &mut parts {
+        match part {
+            Part::Ring | Part::Knob => {
+                let at = if matches!(part, Part::Knob) { knob } else { origin } / screen;
+                (node.left, node.top) = (percent(at.x * 100.0), percent(at.y * 100.0));
+            }
+            Part::SliderKnob => node.top = percent((0.5 - touch.knob * 0.5) * 100.0),
+        }
+    }
+    let want = if *state.get() == GameState::Playing { Visibility::Inherited } else { Visibility::Hidden };
+    for mut visibility in &mut visible {
+        if *visibility != want {
+            *visibility = want;
+        }
     }
 }
 
-fn spawn_overlay(mut commands: Commands) {
+/// Draws one button's icon into a square canvas, centred a little above the caption.
+fn draw_icon(c: &mut Canvas, btn: Btn) {
+    let m = vec2(24.0, 16.0);
+    let at = |angle: f32, r: f32| m + Vec2::from_angle(angle) * r;
+    match btn {
+        Btn::Fire => {
+            c.arc(m, Vec2::splat(11.0), 0.0, TAU, ICON);
+            c.disc(m, 2.0, ICON);
+            for a in [0.0, PI / 2.0, PI, 3.0 * PI / 2.0] {
+                c.line(at(a, 6.0), at(a, 14.0), ICON);
+            }
+        }
+        Btn::Scan => {
+            c.arc(m, Vec2::splat(11.0), PI, TAU, ICON);
+            c.arc(m, Vec2::splat(6.0), PI, TAU, ICON);
+            c.line(m, at(-PI * 0.3, 11.0), ICON);
+            c.disc(m, 1.5, ICON);
+        }
+        Btn::Dash => {
+            for dx in [-6.0, 2.0] {
+                c.line(m + vec2(dx, -7.0), m + vec2(dx + 6.0, 0.0), ICON);
+                c.line(m + vec2(dx + 6.0, 0.0), m + vec2(dx, 7.0), ICON);
+            }
+        }
+        Btn::Flare => {
+            for i in 0..8 {
+                let a = i as f32 * TAU / 8.0;
+                c.line(at(a, 5.0), at(a, 12.0), ICON);
+            }
+            c.disc(m, 2.0, ICON);
+        }
+        Btn::Weapon => {
+            // A missile on its side: body, nose, fins.
+            for dx in [-3.0, 3.0] {
+                c.line(m + vec2(dx, -4.0), m + vec2(dx, 8.0), ICON);
+                c.line(m + vec2(dx, -4.0), m + vec2(0.0, -11.0), ICON);
+                c.line(m + vec2(dx, 3.0), m + vec2(dx.signum() * 8.0, 9.0), ICON);
+            }
+            c.line(m + vec2(-3.0, 8.0), m + vec2(3.0, 8.0), ICON);
+        }
+        Btn::Pause => {
+            c.rect(m + vec2(-6.0, -8.0), m + vec2(-2.0, 8.0), ICON);
+            c.rect(m + vec2(2.0, -8.0), m + vec2(6.0, 8.0), ICON);
+        }
+        Btn::Camera => {
+            let (a, b) = (m + vec2(-12.0, -6.0), m + vec2(12.0, 8.0));
+            c.line(a, vec2(b.x, a.y), ICON);
+            c.line(vec2(b.x, a.y), b, ICON);
+            c.line(b, vec2(a.x, b.y), ICON);
+            c.line(vec2(a.x, b.y), a, ICON);
+            c.line(m + vec2(-5.0, -6.0), m + vec2(-3.0, -9.0), ICON);
+            c.line(m + vec2(-3.0, -9.0), m + vec2(3.0, -9.0), ICON);
+            c.line(m + vec2(3.0, -9.0), m + vec2(5.0, -6.0), ICON);
+            c.arc(m + vec2(0.0, 1.0), Vec2::splat(4.0), 0.0, TAU, ICON);
+        }
+        Btn::Mode => {
+            c.arc(m + vec2(-5.0, 0.0), Vec2::splat(7.0), 0.0, TAU, ICON);
+            c.arc(m + vec2(5.0, 0.0), Vec2::splat(7.0), 0.0, TAU, ICON);
+        }
+        Btn::Resume => {
+            // Filled play triangle: lines between points on two edges sweep the whole shape.
+            let (a, b, t) = (m + vec2(-5.0, -8.0), m + vec2(-5.0, 8.0), m + vec2(8.0, 0.0));
+            for i in 0..=16 {
+                let f = i as f32 / 16.0;
+                c.line(a.lerp(b, f), a.lerp(t, f), ICON);
+            }
+        }
+        Btn::Restart => {
+            let (from, to) = (PI * 0.2, PI * 1.6);
+            c.arc(m, Vec2::splat(10.0), from, to, ICON);
+            let tip = at(to, 10.0);
+            c.line(tip, tip + vec2(4.0, 1.0), ICON);
+            c.line(tip, tip + vec2(-1.0, 4.0), ICON);
+        }
+    }
+}
+
+fn caption(btn: Btn, ship: &Player, arsenal: &Arsenal, counter: &Countermeasures, flight: &FlightMode) -> String {
+    let ready = |left: f32| if left > 0.0 { format!("{left:.1}s") } else { "READY".into() };
+    match btn {
+        Btn::Fire => "FIRE".into(),
+        Btn::Scan => "SCAN".into(),
+        Btn::Pause => "PAUSE".into(),
+        Btn::Camera => "CAM".into(),
+        Btn::Resume => "RESUME".into(),
+        Btn::Restart => "RESTART".into(),
+        Btn::Dash => ready(ship.boost_cooldown),
+        Btn::Flare => ready(counter.flare_cooldown),
+        Btn::Weapon => {
+            let short = match arsenal.selected {
+                Weapon::Plasma => "PLS",
+                Weapon::Rockets => "RKT",
+                Weapon::Missiles => "IR",
+                Weapon::Emp => "EMP",
+            };
+            if arsenal.selected == Weapon::Plasma && arsenal.overheated {
+                format!("{short} HOT")
+            } else {
+                format!("{short} {:.0}%", arsenal.charge(arsenal.selected) * 100.0)
+            }
+        }
+        Btn::Mode => (if flight.decoupled { "DECOUPLED" } else { "COUPLED" }).into(),
+    }
+}
+
+/// Live captions: cooldowns, the current weapon and its charge, flight mode and altitude.
+fn captions(
+    ship: Query<(&Transform, &Player)>,
+    arsenal: Res<Arsenal>,
+    counter: Res<Countermeasures>,
+    flight: Res<FlightMode>,
+    mut buttons: Query<(&TouchCaption, &mut Text)>,
+    mut slider: Query<&mut Text, (With<SliderCaption>, Without<TouchCaption>)>,
+) {
+    let Ok((transform, player)) = ship.single() else { return };
+    for (TouchCaption(btn), mut text) in &mut buttons {
+        let value = caption(*btn, player, &arsenal, &counter, &flight);
+        if text.0 != value {
+            text.0 = value;
+        }
+    }
+    let altitude = format!("ALT {:.0}M", transform.translation.y);
+    for mut text in &mut slider {
+        if text.0 != altitude {
+            text.0 = altitude.clone();
+        }
+    }
+}
+
+/// Brightens and slightly shrinks a button while a thumb is on it.
+fn style_buttons(
+    touch: Res<TouchState>,
+    mut buttons: Query<(&TouchButton, &mut BackgroundColor, &mut BorderColor, &mut UiTransform, &mut ImageNode)>,
+) {
+    for (TouchButton(btn), mut fill, mut edge, mut transform, mut icon) in &mut buttons {
+        let held = touch.held.iter().any(|h| h.role == Role::Button(*btn));
+        let (base, alpha, edge_alpha, scale, tint) = if held {
+            ((0.16, 0.42, 0.3), 0.85, 1.0, 0.92, 1.0)
+        } else {
+            ((0.05, 0.12, 0.1), 0.45, 0.7, 1.0, 0.75)
+        };
+        fill.0 = Color::srgba(base.0, base.1, base.2, alpha);
+        *edge = BorderColor::all(Color::srgba(0.3, 1.0, 0.7, edge_alpha));
+        transform.scale = Vec2::splat(scale);
+        icon.color = Color::srgba(1.0, 1.0, 1.0, tint);
+    }
+}
+
+fn spawn_overlay(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     commands
         .spawn(Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), ..default() })
         .with_children(|root| {
-            for (knob, side) in [(false, STICK_RADIUS * 2.0), (true, 0.07)] {
+            // Stick ring, then its knob.
+            for (part, side) in [(Part::Ring, STICK_RADIUS * 2.0), (Part::Knob, 0.06)] {
                 root.spawn((
-                    StickPart(knob),
+                    part,
+                    FlightOnly,
                     Visibility::Hidden,
                     disc(STICK_HOME, side),
-                    BackgroundColor(Color::srgba(0.3, 1.0, 0.7, if knob { 0.35 } else { 0.08 })),
+                    BackgroundColor(Color::srgba(0.3, 1.0, 0.7, if matches!(part, Part::Knob) { 0.35 } else { 0.08 })),
                     BorderColor::all(Color::srgba(0.3, 1.0, 0.7, 0.5)),
                 ));
             }
-            for (btn, cx, cy, side, label) in BUTTONS {
+
+            for (btn, cx, cy, side) in BUTTONS {
+                let mut icon = Canvas::new(&mut images, 48, 48, 2);
+                draw_icon(&mut icon, btn);
+                icon.upload(&mut images);
                 root.spawn((
                     TouchButton(btn),
                     Visibility::Hidden,
                     disc(Vec2::new(cx, cy), side),
+                    ImageNode::new(icon.image.clone()),
                     BackgroundColor(Color::srgba(0.05, 0.12, 0.1, 0.45)),
                     BorderColor::all(Color::srgba(0.3, 1.0, 0.7, 0.7)),
+                    UiTransform::default(),
                 ))
                 .with_child((
-                    Text::new(label),
-                    TextFont { font_size: FontSize::Px(14.0), ..default() },
+                    TouchCaption(btn),
+                    Text::default(),
+                    TextFont { font_size: FontSize::Px(9.0), ..default() },
                     TextColor(Color::srgb(0.6, 1.0, 0.85)),
+                    TextLayout::justify(Justify::Center),
+                    Node { position_type: PositionType::Absolute, bottom: percent(12), width: percent(100), ..default() },
                 ));
             }
+
+            // Climb slider: a track with a centre notch, a knob, and the altitude above it.
+            root.spawn((
+                FlightOnly,
+                Visibility::Hidden,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: percent(SLIDER_X * 100.0),
+                    top: percent(SLIDER_Y * 100.0),
+                    margin: UiRect { left: vw(-SLIDER_W * 50.0), top: vh(-SLIDER_H * 50.0), ..default() },
+                    width: vw(SLIDER_W * 100.0),
+                    height: vh(SLIDER_H * 100.0),
+                    border: UiRect::all(px(2)),
+                    border_radius: BorderRadius::MAX,
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.02, 0.08, 0.06, 0.45)),
+                BorderColor::all(Color::srgba(0.3, 1.0, 0.7, 0.6)),
+            ))
+            .with_children(|track| {
+                track.spawn((
+                    Node { position_type: PositionType::Absolute, top: percent(50), width: percent(100), height: px(2), ..default() },
+                    BackgroundColor(Color::srgba(0.3, 1.0, 0.7, 0.5)),
+                ));
+                track.spawn((
+                    Part::SliderKnob,
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: percent(50),
+                        top: percent(50),
+                        margin: UiRect { left: vw(-SLIDER_KNOB * 50.0), top: vw(-SLIDER_KNOB * 50.0), ..default() },
+                        width: vw(SLIDER_KNOB * 100.0),
+                        height: vw(SLIDER_KNOB * 100.0),
+                        border: UiRect::all(px(2)),
+                        border_radius: BorderRadius::MAX,
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.3, 1.0, 0.7, 0.35)),
+                    BorderColor::all(Color::srgba(0.3, 1.0, 0.7, 0.8)),
+                ));
+                track.spawn((
+                    SliderCaption,
+                    Text::default(),
+                    TextFont { font_size: FontSize::Px(10.0), ..default() },
+                    TextColor(Color::srgb(0.6, 1.0, 0.85)),
+                    TextLayout::justify(Justify::Center),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        bottom: percent(100),
+                        left: percent(-100),
+                        width: percent(300),
+                        margin: UiRect::bottom(px(4)),
+                        ..default()
+                    },
+                ));
+            });
         });
 }
 
@@ -318,29 +658,72 @@ fn show_buttons(state: Res<State<GameState>>, mut buttons: Query<(&TouchButton, 
 mod tests {
     use super::*;
 
-    #[test]
-    fn stick_and_buttons_map_as_expected() {
-        let origin = Vec2::new(100.0, 300.0);
-        // Dragging right by the radius is full strafe right; dragging up on screen is forward.
-        assert_eq!(stick_axes(origin, origin + Vec2::new(50.0, 0.0), 50.0), Vec2::new(1.0, 0.0));
-        assert_eq!(stick_axes(origin, origin + Vec2::new(0.0, -50.0), 50.0), Vec2::new(0.0, 1.0));
-        // Past the radius it clamps to unit length, and no drag is centred.
-        assert!((stick_axes(origin, origin + Vec2::new(500.0, 500.0), 50.0).length() - 1.0).abs() < 1e-5);
-        assert_eq!(stick_axes(origin, origin, 50.0), Vec2::ZERO);
+    /// The phone's logical size, 20:9.
+    const PHONE: Vec2 = Vec2::new(955.0, 450.0);
 
-        let screen = Vec2::new(1000.0, 500.0);
-        let fire = Vec2::new(0.90 * 1000.0, 0.75 * 500.0);
-        assert_eq!(button_at(fire, screen, GameState::Playing), Some(Btn::Fire));
-        assert_eq!(button_at(fire, screen, GameState::Paused), None);
-        assert_eq!(button_at(Vec2::new(10.0, 10.0), screen, GameState::Playing), None);
-        // No two buttons of one screen overlap on a 20:9 phone.
-        for (i, &(a, ax, ay, asize, _)) in BUTTONS.iter().enumerate() {
-            for &(b, bx, by, bsize, _) in &BUTTONS[i + 1..] {
-                if shown(a, GameState::Paused) == shown(b, GameState::Paused) {
-                    let reach = (asize + bsize) / 2.0;
-                    assert!((ax - bx).abs() > reach || (ay - by).abs() * 0.45 > reach, "{a:?} overlaps {b:?}");
+    #[test]
+    fn stick_has_a_dead_zone_and_a_curve() {
+        let origin = Vec2::new(100.0, 300.0);
+        // Inside the 15% dead zone nothing moves, so a resting thumb is still.
+        assert_eq!(stick_axes(origin, origin + Vec2::new(0.1 * 50.0, 0.0), 50.0), Vec2::ZERO);
+        // Full throw is unit length, and beyond it clamps; dragging up is forward (+y).
+        assert!((stick_axes(origin, origin + Vec2::new(0.0, -50.0), 50.0).y - 1.0).abs() < 1e-5);
+        assert!((stick_axes(origin, origin + Vec2::new(500.0, 0.0), 50.0).x - 1.0).abs() < 1e-5);
+        // Halfway through the live band the curve gives 0.5^1.4, not 0.5.
+        let half = origin + Vec2::new(0.575 * 50.0, 0.0);
+        assert!((stick_axes(origin, half, 50.0).x - 0.5f32.powf(1.4)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn aim_is_resolution_independent() {
+        // A full-width drag is 5.5 rad of yaw; pitch is 0.7 of that, and the signs match the mouse.
+        assert!((aim(Vec2::new(800.0, 0.0), 800.0).x - AIM_RAD_PER_WIDTH).abs() < 1e-5);
+        assert!((aim(Vec2::new(0.0, 400.0), 800.0).y - AIM_RAD_PER_WIDTH * PITCH_RATIO / 2.0).abs() < 1e-5);
+        assert_eq!(aim(Vec2::ZERO, 800.0), Vec2::ZERO);
+    }
+
+    #[test]
+    fn slider_maps_height_to_climb_with_a_dead_zone() {
+        let centre = SLIDER_Y * PHONE.y;
+        assert_eq!(climb_value(centre, PHONE.y), 0.0);
+        // Inside the 20% dead zone, still zero.
+        assert_eq!(climb_value(centre - 0.1 * SLIDER_H * PHONE.y / 2.0, PHONE.y), 0.0);
+        // Top of the track is full climb, bottom full dive, and the live band is rescaled.
+        assert!((climb_value(centre - SLIDER_H * PHONE.y / 2.0, PHONE.y) - 1.0).abs() < 1e-5);
+        assert!((climb_value(centre + SLIDER_H * PHONE.y / 2.0, PHONE.y) + 1.0).abs() < 1e-5);
+        let halfway = centre - SLIDER_H * PHONE.y / 4.0;
+        assert!((climb_value(halfway, PHONE.y) - (0.5 - SLIDER_DEAD) / (1.0 - SLIDER_DEAD)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn buttons_hit_in_their_circle_only() {
+        let fire = vec2(0.885 * PHONE.x, 0.72 * PHONE.y);
+        assert_eq!(button_at(fire, PHONE, GameState::Playing), Some(Btn::Fire));
+        assert_eq!(button_at(fire, PHONE, GameState::Paused), None);
+        // The corner of the bounding square is outside the circle.
+        let r = 0.115 * PHONE.x / 2.0;
+        assert_eq!(button_at(fire + Vec2::splat(r * 0.95), PHONE, GameState::Playing), None);
+        assert_eq!(button_at(vec2(10.0, 10.0), PHONE, GameState::Playing), None);
+        assert_eq!(button_at(vec2(0.38 * PHONE.x, 0.70 * PHONE.y), PHONE, GameState::Paused), Some(Btn::Resume));
+    }
+
+    #[test]
+    fn no_two_buttons_overlap_on_a_phone() {
+        let px_of = |&(_, x, y, d): &(Btn, f32, f32, f32)| (vec2(x * PHONE.x, y * PHONE.y), d * PHONE.x / 2.0);
+        for (i, a) in BUTTONS.iter().enumerate() {
+            for b in &BUTTONS[i + 1..] {
+                if shown(a.0, GameState::Playing) == shown(b.0, GameState::Playing) {
+                    let ((ca, ra), (cb, rb)) = (px_of(a), px_of(b));
+                    assert!((ca - cb).length() > ra + rb, "{:?} overlaps {:?}", a.0, b.0);
                 }
             }
+        }
+        // The climb slider track stays clear of every flight button.
+        for &(btn, x, y, d) in BUTTONS.iter().filter(|b| shown(b.0, GameState::Playing)) {
+            let centre = vec2(x * PHONE.x, y * PHONE.y);
+            let radius = d * PHONE.x / 2.0;
+            let nearest = vec2(centre.x.clamp(SLIDER_X * PHONE.x - SLIDER_W * PHONE.x / 2.0, SLIDER_X * PHONE.x + SLIDER_W * PHONE.x / 2.0), centre.y.clamp(SLIDER_Y * PHONE.y - SLIDER_H * PHONE.y / 2.0, SLIDER_Y * PHONE.y + SLIDER_H * PHONE.y / 2.0));
+            assert!((centre - nearest).length() > radius, "{btn:?} touches the slider");
         }
     }
 }

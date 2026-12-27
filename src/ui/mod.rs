@@ -1,6 +1,6 @@
 //! Glass-cockpit HUD, the cockpit's live screens, menus and the settings overlay.
 
-mod canvas;
+pub(crate) mod canvas;
 
 use bevy::{camera::RenderTarget, gltf::GltfMaterialName, prelude::*, render::render_resource::TextureFormat, text::FontSize};
 use std::f32::consts::{PI, TAU};
@@ -170,8 +170,8 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
             ..default()
         }
     };
-    // The phone HUD drops what the touch buttons or the radar already show, and moves the bottom
-    // readouts to the middle, clear of both thumbs.
+    // The phone HUD drops what the touch buttons, slider or radar already show: the bottom weapon
+    // block and the bottom readout column.
     let phone = crate::touch::enabled();
     let desktop_only = if phone { Display::None } else { Display::Flex };
     commands.spawn((HudRoot, full(), Visibility::Hidden)).with_children(|hud| {
@@ -271,8 +271,9 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
         // Bottom-left: compact 1-4 weapon selector, then the active weapon and ammo lines.
         hud.spawn(Node {
             position_type: PositionType::Absolute,
-            left: if phone { percent(27) } else { px(28) },
-            bottom: px(if phone { 10.0 } else { 22.0 }),
+            left: px(28),
+            bottom: px(22),
+            display: desktop_only,
             flex_direction: FlexDirection::Column,
             row_gap: px(4),
             ..default()
@@ -286,8 +287,9 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
         // Bottom-right: altitude and threat readouts.
         hud.spawn(Node {
             position_type: PositionType::Absolute,
-            right: if phone { percent(38) } else { px(28) },
-            bottom: px(if phone { 10.0 } else { 22.0 }),
+            right: px(28),
+            bottom: px(22),
+            display: desktop_only,
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::End,
             row_gap: px(2),
@@ -496,7 +498,7 @@ fn banner(
     let (message, color) = match state.get() {
         GameState::GameOver if burning => (String::new(), RED),
         GameState::Menu if phone => (
-            "X - P O L I C E\nSector 9 airborne patrol\n\nTAP TO START\n\nLeft thumb: move      Drag on the right: aim\nFIRE and SCAN: hold      UP / DOWN: climb and dive".to_string(),
+            "X - P O L I C E\nSector 9 airborne patrol\n\nTAP TO START\n\nLeft: float the stick to fly      Drag anywhere else: aim\nHold FIRE or SCAN (drag them to aim too)      Right slider: climb and dive".to_string(),
             GREEN,
         ),
         GameState::Briefing if phone => (

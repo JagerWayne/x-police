@@ -20,7 +20,8 @@ android {
         versionCode 1
         versionName cargoVersion
         ndk {
-            abiFilters 'arm64-v8a'
+            // Default arm64 only; build-apk.bat x86_64 passes -PxpoliceAbis=x86_64 for the emulator.
+            abiFilters = (project.findProperty('xpoliceAbis') ?: 'arm64-v8a').split(',')
         }
     }
     buildTypes {
