@@ -9,6 +9,8 @@ crate-type = ["lib", "cdylib"]
 
 [dependencies]
 bevy = { version = "0.20.1", features = ["wav"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.dev]
 opt-level = 1
@@ -22,6 +24,5 @@ bevy = { version = "0.20.1", features = ["android-game-activity"] }
 # rustls with ring (no OpenSSL) so TLS cross-compiles with the NDK clang that cargo-ndk provides.
 # Pinned: ureq 3.6+ made "rustls" use aws-lc-rs (C build); 3.1.x still uses ring, which cross-compiles with plain NDK clang.
 ureq = { version = "=3.1.4", default-features = false, features = ["rustls", "json"] }
-serde_json = "1"
 # Same jni line android-activity 0.6 uses, so Cargo unifies them.
 jni = "0.22"

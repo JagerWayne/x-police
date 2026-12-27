@@ -42,11 +42,12 @@ pub enum Btn {
     Camera,
     Mode,
     Siren,
+    Skip,
 }
 
 /// Button centres (x of width, y of height) and diameter as a fraction of width. The fire
 /// group sits bottom-right, the menu keys along the top, and the sticks own the left and right.
-const BUTTONS: [(Btn, f32, f32, f32); 13] = [
+const BUTTONS: [(Btn, f32, f32, f32); 14] = [
     (Btn::Fire, 0.685, 0.78, 0.10),
     (Btn::Scan, 0.675, 0.52, 0.065),
     (Btn::Lock, 0.76, 0.42, 0.07),
@@ -60,6 +61,7 @@ const BUTTONS: [(Btn, f32, f32, f32); 13] = [
     (Btn::Resume, 0.38, 0.70, 0.09),
     (Btn::Restart, 0.62, 0.70, 0.09),
     (Btn::Aim, 0.5, 0.82, 0.12),
+    (Btn::Skip, 0.065, 0.30, 0.052),
 ];
 
 /// Which stick a touch is driving: left moves the ship, right turns it.
@@ -159,7 +161,7 @@ struct TouchFrame {
 }
 
 #[derive(Resource, Default)]
-struct TouchState {
+pub(crate) struct TouchState {
     held: Vec<Held>,
     frame: TouchFrame,
     /// The climb knob as drawn: follows the thumb, then eases back to centre on release.
@@ -189,18 +191,19 @@ enum Part {
 #[derive(Component)]
 struct FlightOnly;
 
-fn shown(btn: Btn, state: GameState) -> bool {
+fn shown(btn: Btn, state: GameState, tutorial: bool) -> bool {
     match btn {
         Btn::Resume | Btn::Restart | Btn::Aim => state == GameState::Paused,
+        Btn::Skip => tutorial && matches!(state, GameState::Playing | GameState::Paused),
         _ => state == GameState::Playing,
     }
 }
 
 /// The visible button under `pos` (logical window pixels), nearest centre first.
-fn button_at(pos: Vec2, screen: Vec2, state: GameState) -> Option<Btn> {
+fn button_at(pos: Vec2, screen: Vec2, state: GameState, tutorial: bool) -> Option<Btn> {
     BUTTONS
         .iter()
-        .filter(|&&(btn, ..)| shown(btn, state))
+        .filter(|&&(btn, ..)| shown(btn, state, tutorial))
         .map(|&(btn, x, y, d)| (btn, (pos - vec2(x * screen.x, y * screen.y)).length() / (d * screen.x / 2.0)))
         .filter(|&(_, reach)| reach <= HIT_SLOP)
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -258,6 +261,7 @@ fn touch_input(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut touch: ResMut<TouchState>,
     update_banner: Query<(), With<UpdateBanner>>,
+    tutorial: Res<crate::tutorial::Tutorial>,
 ) {
     let screen = Vec2::new(window.width(), window.height());
     let state = *state.get();
@@ -280,12 +284,14 @@ fn touch_input(
         press(&mut keys, KeyCode::Escape);
     }
 
-    // Any tap on a menu or end screen confirms, as Enter does.
+    // Any tap on a menu or end screen confirms, as Enter does. On the title screen the left
+    // half starts the tutorial (T) and the right half goes straight to mission 1 (Enter).
     if matches!(state, GameState::Menu | GameState::Briefing | GameState::MissionComplete | GameState::GameOver)
         // The bottom strip belongs to the update banner while one is up.
-        && touches.iter_just_pressed().any(|t| update_banner.is_empty() || t.position().y < screen.y * 0.75)
+        && let Some(tap) = touches.iter_just_pressed().map(|t| t.position()).find(|p| update_banner.is_empty() || p.y < screen.y * 0.75)
     {
-        press(&mut keys, KeyCode::Enter);
+        let tutorial_half = state == GameState::Menu && tap.x < screen.x * 0.5;
+        press(&mut keys, if tutorial_half { KeyCode::KeyT } else { KeyCode::Enter });
     }
 
     release(&mut touch, &mut frame, |id| touches.just_released(id) || touches.just_canceled(id));
@@ -295,7 +301,7 @@ fn touch_input(
         // Ids are reused by the OS: a role left under this id belongs to a finger that is gone.
         touch.held.retain(|h| h.id != t.id());
         let flying = state == GameState::Playing;
-        let role = match button_at(pos, screen, state) {
+        let role = match button_at(pos, screen, state, tutorial.active) {
             Some(btn) => Role::Button(btn),
             None if !flying => continue,
             // One finger each: a resting palm must not override the thumb already there.
@@ -315,6 +321,7 @@ fn touch_input(
                 Btn::Mode => press(&mut keys, KeyCode::KeyV),
                 Btn::Lock => press(&mut keys, KeyCode::KeyT),
                 Btn::Siren => press(&mut keys, KeyCode::KeyN),
+                Btn::Skip => press(&mut keys, KeyCode::Tab),
                 Btn::Aim => touch.aim_drag = !touch.aim_drag,
                 Btn::Dash => frame.dash = true,
                 Btn::Weapon => frame.cycle = true,
@@ -371,7 +378,7 @@ fn press(keys: &mut ButtonInput<KeyCode>, key: KeyCode) {
     keys.release(key);
 }
 
-fn apply_touch(touch: Res<TouchState>, time: Res<Time>, mut controls: ResMut<Controls>) {
+pub(crate) fn apply_touch(touch: Res<TouchState>, time: Res<Time>, mut controls: ResMut<Controls>) {
     let f = &touch.frame;
     controls.thrust = (controls.thrust + vec3(f.stick.x, f.climb, f.stick.y)).clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
     controls.look += f.look + turn_look(f.turn, time.delta_secs());
@@ -515,6 +522,14 @@ fn draw_icon(c: &mut Canvas, btn: Btn) {
             c.arc(m + vec2(-5.0, 0.0), Vec2::splat(7.0), 0.0, TAU, ICON);
             c.arc(m + vec2(5.0, 0.0), Vec2::splat(7.0), 0.0, TAU, ICON);
         }
+        Btn::Skip => {
+            // Two chevrons pointing right and a bar at the end.
+            for dx in [-7.0, 0.0] {
+                c.line(m + vec2(dx - 4.0, -7.0), m + vec2(dx + 3.0, 0.0), ICON);
+                c.line(m + vec2(dx + 3.0, 0.0), m + vec2(dx - 4.0, 7.0), ICON);
+            }
+            c.line(m + vec2(8.0, -7.0), m + vec2(8.0, 7.0), ICON);
+        }
         Btn::Lock => {
             // Target brackets around a centre dot.
             for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
@@ -560,6 +575,7 @@ fn caption(btn: Btn, ship: &Player, arsenal: &Arsenal, counter: &Countermeasures
         Btn::Fire => "FIRE".into(),
         Btn::Scan => "SCAN".into(),
         Btn::Lock => "LOCK".into(),
+        Btn::Skip => "SKIP".into(),
         Btn::Pause => "PAUSE".into(),
         Btn::Camera => "CAM".into(),
         Btn::Resume => "RESUME".into(),
@@ -730,9 +746,9 @@ fn spawn_overlay(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         });
 }
 
-fn show_buttons(state: Res<State<GameState>>, mut buttons: Query<(&TouchButton, &mut Visibility)>) {
+fn show_buttons(state: Res<State<GameState>>, tutorial: Res<crate::tutorial::Tutorial>, mut buttons: Query<(&TouchButton, &mut Visibility)>) {
     for (button, mut visibility) in &mut buttons {
-        let want = if shown(button.0, *state.get()) { Visibility::Visible } else { Visibility::Hidden };
+        let want = if shown(button.0, *state.get(), tutorial.active) { Visibility::Visible } else { Visibility::Hidden };
         if *visibility != want {
             *visibility = want;
         }
@@ -783,13 +799,13 @@ mod tests {
     #[test]
     fn buttons_hit_in_their_circle_only() {
         let fire = vec2(0.685 * PHONE.x, 0.78 * PHONE.y);
-        assert_eq!(button_at(fire, PHONE, GameState::Playing), Some(Btn::Fire));
-        assert_eq!(button_at(fire, PHONE, GameState::Paused), None);
+        assert_eq!(button_at(fire, PHONE, GameState::Playing, false), Some(Btn::Fire));
+        assert_eq!(button_at(fire, PHONE, GameState::Paused, false), None);
         // The corner of the bounding square is outside the circle.
         let r = 0.10 * PHONE.x / 2.0;
-        assert_eq!(button_at(fire + Vec2::splat(r * 0.95), PHONE, GameState::Playing), None);
-        assert_eq!(button_at(vec2(10.0, 10.0), PHONE, GameState::Playing), None);
-        assert_eq!(button_at(vec2(0.38 * PHONE.x, 0.70 * PHONE.y), PHONE, GameState::Paused), Some(Btn::Resume));
+        assert_eq!(button_at(fire + Vec2::splat(r * 0.95), PHONE, GameState::Playing, false), None);
+        assert_eq!(button_at(vec2(10.0, 10.0), PHONE, GameState::Playing, false), None);
+        assert_eq!(button_at(vec2(0.38 * PHONE.x, 0.70 * PHONE.y), PHONE, GameState::Paused, false), Some(Btn::Resume));
     }
 
     #[test]
@@ -806,7 +822,7 @@ mod tests {
         let px_of = |&(_, x, y, d): &(Btn, f32, f32, f32)| (vec2(x * PHONE.x, y * PHONE.y), d * PHONE.x / 2.0);
         for (i, a) in BUTTONS.iter().enumerate() {
             for b in &BUTTONS[i + 1..] {
-                if shown(a.0, GameState::Playing) == shown(b.0, GameState::Playing) {
+                if shown(a.0, GameState::Playing, true) == shown(b.0, GameState::Playing, true) {
                     let ((ca, ra), (cb, rb)) = (px_of(a), px_of(b));
                     assert!((ca - cb).length() > ra + rb, "{:?} overlaps {:?}", a.0, b.0);
                 }
@@ -814,13 +830,13 @@ mod tests {
         }
         // Neither stick's home lies under a flight button, and the turn stick's home is clear of them.
         for home in [STICK_HOME, TURN_HOME] {
-            for &(btn, x, y, d) in BUTTONS.iter().filter(|b| shown(b.0, GameState::Playing)) {
+            for &(btn, x, y, d) in BUTTONS.iter().filter(|b| shown(b.0, GameState::Playing, true)) {
                 let centre = vec2(x * PHONE.x, y * PHONE.y);
                 assert!((centre - home * PHONE).length() > d * PHONE.x / 2.0, "{btn:?} covers a stick home");
             }
         }
         // The climb slider track stays clear of every flight button.
-        for &(btn, x, y, d) in BUTTONS.iter().filter(|b| shown(b.0, GameState::Playing)) {
+        for &(btn, x, y, d) in BUTTONS.iter().filter(|b| shown(b.0, GameState::Playing, true)) {
             let centre = vec2(x * PHONE.x, y * PHONE.y);
             let radius = d * PHONE.x / 2.0;
             let nearest = vec2(centre.x.clamp(SLIDER_X * PHONE.x - SLIDER_W * PHONE.x / 2.0, SLIDER_X * PHONE.x + SLIDER_W * PHONE.x / 2.0), centre.y.clamp(SLIDER_Y * PHONE.y - SLIDER_H * PHONE.y / 2.0, SLIDER_Y * PHONE.y + SLIDER_H * PHONE.y / 2.0));

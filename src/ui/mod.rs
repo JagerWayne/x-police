@@ -10,7 +10,7 @@ use crate::{
     combat::{
         Arsenal, Kind, LOCK_TIME, Target, Weapon, aim_point, countermeasures::Countermeasures, lead_point, muzzle_centre,
     },
-    mission::{Feed, Mission, Phase},
+    mission::{Campaign, Feed, Mission},
     photo::{HudOverlay, PhotoHint, PhotoMode},
     player::{CockpitRoot, Player},
     tuning::{FlightMode, PlayerHit},
@@ -108,8 +108,8 @@ struct Gauges {
 }
 
 #[derive(Resource, Default)]
-struct Overlay {
-    open: bool,
+pub(crate) struct Overlay {
+    pub(crate) open: bool,
     row: usize,
 }
 
@@ -505,6 +505,8 @@ fn visibility(
 fn banner(
     state: Res<State<GameState>>,
     mission: Res<Mission>,
+    campaign: Res<Campaign>,
+    tutorial: Res<crate::tutorial::Tutorial>,
     mut banner: Query<(&Label, &mut Text, &mut BackgroundColor, &mut TextColor)>,
     ship: Query<&Player>,
     time: Res<Time>,
@@ -517,34 +519,25 @@ fn banner(
     let (message, color) = match state.get() {
         GameState::GameOver if burning => (String::new(), RED),
         GameState::Menu if phone => (
-            "X - P O L I C E\nSector 9 airborne patrol\n\nTAP TO START\n\nLeft stick: forward, back, strafe      Right stick: turn 360 and pitch\nLeft slider: climb and dive      FIRE, SCAN, LOCK, SIREN on the right\nPAUSE, then AIM: STICKS or AIM: DRAG (drag to aim anywhere)".to_string(),
+            "X - P O L I C E\nSector 9 airborne patrol\n\nTAP LEFT: TUTORIAL (skippable)    TAP RIGHT: MISSION 1\n\nLeft stick: forward, back, strafe      Right stick: turn 360 and pitch\nLeft slider: climb and dive      FIRE, SCAN, LOCK, SIREN on the right\nPAUSE, then AIM: STICKS or AIM: DRAG (drag to aim anywhere)".to_string(),
             GREEN,
         ),
-        GameState::Briefing if phone => (
-            "PATROL BRIEFING - HAVR-X\n\n1. Scan the three marked convoy trucks in the avenue canyon.\n2. Break the raider ambush on the police barricade.\n3. Stop the illegal cargo carrier before the red sector tunnel.\n\nHold SCAN on a contact. IR missiles: hold FIRE to lock, lift to launch.\nThe EMP stalls vehicles; two hits disable the carrier.\n\nTAP TO LAUNCH".to_string(),
-            GREEN,
-        ),
+        GameState::Briefing if tutorial.active && phone => ("TUTORIAL - HAVR-X FLIGHT SCHOOL\n\nEvery control, one step at a time. Nothing can hurt you here.\nThe SKIP button leaves the tutorial at any time.\n\nTAP TO BEGIN".to_string(), GREEN),
+        GameState::Briefing if tutorial.active => ("TUTORIAL - HAVR-X FLIGHT SCHOOL\n\nEvery control, one step at a time. Nothing can hurt you here.\nTAB leaves the tutorial at any time.\n\nPress ENTER to begin".to_string(), GREEN),
+        GameState::Briefing if phone => (mission.def(&campaign).briefing.get(true).to_string(), GREEN),
         GameState::Paused if phone => ("PAUSED".to_string(), GREEN),
-        GameState::MissionComplete if phone => (
-            format!("MISSION COMPLETE\n\nSector 9 secured in {:.0} s\n\nTAP to fly again", mission.elapsed),
-            GREEN,
-        ),
-        GameState::GameOver if phone => (format!("PATROL FAILED\n\n{}\n\nTAP to retry", mission.failure), RED),
+        GameState::MissionComplete if phone => (mission.complete_text(&campaign, true), GREEN),
+        GameState::GameOver if phone => (format!("{} FAILED\n\n{}\n\nTAP to retry", mission.def(&campaign).title, mission.failure), RED),
         GameState::Menu => (
-            "X - P O L I C E\nSector 9 airborne patrol\n\nPress ENTER (pad A)\n\nWASD thrust    SPACE/E climb    CTRL/Q dive    SHIFT dash\nMouse aim    LMB fire    F / RMB scan    1-4 weapons    C camera\nV flight mode (coupled / decoupled)    X flares    ESC pause    P photo mode    F1 graphics\nT target lock    N police siren on/off".to_string(),
+            "X - P O L I C E\nSector 9 airborne patrol\n\nENTER: mission 1 (pad A)    T: tutorial (skippable)\n\nWASD thrust    SPACE/E climb    CTRL/Q dive    SHIFT dash\nMouse aim    LMB fire    F / RMB scan    1-4 weapons    C camera\nV flight mode (coupled / decoupled)    X flares    ESC pause    P photo mode    F1 graphics\nT target lock    N police siren on/off".to_string(),
             GREEN,
         ),
-        GameState::Briefing => (
-            "PATROL BRIEFING - HAVR-X\n\n1. Scan the three marked convoy trucks in the avenue canyon.\n2. Break the raider ambush on the police barricade.\n3. Stop the illegal cargo carrier before the red sector tunnel.\n\nHold F on a contact to scan it. IR missiles: hold fire to lock, release to launch.\nThe EMP stalls vehicles; two hits disable the carrier.\n\nPress ENTER to launch".to_string(),
-            GREEN,
-        ),
+        GameState::Briefing => (mission.def(&campaign).briefing.get(false).to_string(), GREEN),
         GameState::Playing | GameState::Photo => (String::new(), GREEN),
+        GameState::Paused if tutorial.active => ("PAUSED\n\nESC resume    F1 graphics    TAB skip tutorial".to_string(), GREEN),
         GameState::Paused => ("PAUSED\n\nESC resume    R restart sortie    F1 graphics".to_string(), GREEN),
-        GameState::MissionComplete => (
-            format!("MISSION COMPLETE\n\nSector 9 secured in {:.0} s\n\nENTER to fly again", mission.elapsed),
-            GREEN,
-        ),
-        GameState::GameOver => (format!("PATROL FAILED\n\n{}\n\nENTER to retry", mission.failure), RED),
+        GameState::MissionComplete => (mission.complete_text(&campaign, false), GREEN),
+        GameState::GameOver => (format!("{} FAILED\n\n{}\n\nENTER to retry", mission.def(&campaign).title, mission.failure), RED),
     };
     for (label, mut text, mut background, mut text_color) in &mut banner {
         if *label == Label::Banner {
@@ -577,6 +570,8 @@ fn texts(
     ship: Query<(&Transform, &Player)>,
     arsenal: Res<Arsenal>,
     mission: Res<Mission>,
+    campaign: Res<Campaign>,
+    tutorial: Res<crate::tutorial::Tutorial>,
     feed: Res<Feed>,
     targets: Query<(&Transform, &Target)>,
     flight: Res<FlightMode>,
@@ -626,15 +621,9 @@ fn texts(
         None => ("NO TARGET".into(), GREEN),
     };
     let facts = mission.facts;
-    let objective = match mission.phase {
-        Phase::Scan => format!("OBJECTIVE 1/3\nScan marked trucks  {}/3", facts.trucks_scanned),
-        Phase::Defend => format!("OBJECTIVE 2/3\nDefend the barricade  {} units\nRaiders left  {}", facts.police_alive, facts.raiders_left),
-        Phase::Chase => {
-            let carrier = targets.iter().find(|(_, t)| t.kind == Kind::Carrier);
-            let left = carrier.map_or(0.0, |(t, _)| (t.translation.z - TUNNEL_Z).max(0.0));
-            format!("OBJECTIVE 3/3\nStop the carrier\nTunnel in {left:.0}m")
-        }
-    };
+    let carrier = targets.iter().find(|(_, t)| t.kind == Kind::Carrier);
+    let tunnel = carrier.map_or(0.0, |(t, _)| (t.translation.z - TUNNEL_Z).max(0.0));
+    let objective = if tutorial.active { String::new() } else { mission.objective(&campaign, &facts, tunnel) };
     let radio = feed.0.iter().map(|l| l.0.as_str()).collect::<Vec<_>>().join("\n");
 
     let selector = Weapon::ALL

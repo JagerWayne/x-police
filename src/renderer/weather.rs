@@ -4,7 +4,7 @@ use bevy::{light::FogVolume, prelude::*};
 
 use super::GraphicsSettings;
 use crate::{
-    mission::{Mission, Phase},
+    mission::{Campaign, Mission},
     tuning::GameplayTuning,
 };
 
@@ -12,15 +12,6 @@ use crate::{
 pub const HAZE_DENSITY: f32 = 0.0036;
 /// Ease rate toward the target level, per second of virtual time.
 const EASE_RATE: f32 = 0.5;
-
-/// Per-phase weather scale before the tuning multiplier. Defend is the mission default.
-fn phase_scale(phase: Phase) -> f32 {
-    match phase {
-        Phase::Scan => 0.7,
-        Phase::Defend => 1.0,
-        Phase::Chase => 1.3,
-    }
-}
 
 /// 1.0 reproduces the tuned look. 0 is a drizzle, not dry: each mapping keeps a floor.
 #[derive(Resource, Default)]
@@ -43,9 +34,11 @@ pub fn ease_weather(
     time: Res<Time>,
     tuning: Res<GameplayTuning>,
     mission: Res<Mission>,
+    campaign: Res<Campaign>,
     mut weather: ResMut<Weather>,
 ) {
-    let target = (tuning.weather_intensity * phase_scale(mission.phase)).max(0.0);
+    // Each stage of the mission script sets its own weather scale.
+    let target = (tuning.weather_intensity * mission.weather(&campaign)).max(0.0);
     // Start at the phase value so each launch does not ramp up from dry.
     if !weather.primed {
         weather.level = target;

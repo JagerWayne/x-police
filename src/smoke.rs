@@ -187,7 +187,20 @@ fn tour(
     {
         hits.write(PlayerHit { from: ship.translation + *ship.right() * 40.0 });
     }
-    if at(68.0) {
+    // Tutorial: back to the title screen, T starts it, ENTER launches; a shot once it is running.
+    if at(68.2) {
+        next.set(GameState::Menu);
+    }
+    if at(68.6) {
+        keys.press(KeyCode::KeyT);
+    }
+    if at(70.0) {
+        keys.press(KeyCode::Enter);
+    }
+    if at(72.0) {
+        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(format!("{}/21_tutorial.png", smoke.folder)));
+    }
+    if at(75.0) {
         exit.write(AppExit::Success);
     }
 }

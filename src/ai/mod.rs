@@ -6,6 +6,7 @@ use crate::{
     Flight, GameState, MissionEntity,
     audio::Sfx,
     combat::{Kind, Projectile, Target, countermeasures::Seeker, fx::FxAssets},
+    mission::data::{Spawns, Truck},
     physics::Body,
     player::Player,
     renderer::textures,
@@ -267,7 +268,7 @@ fn model(commands: &mut Commands, assets: &AssetServer, name: &str, transform: T
 }
 
 /// Civilians are a few instanced boxes each, so hundreds stay cheap.
-pub fn spawn_civilians(commands: &mut Commands, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>) {
+pub fn spawn_civilians(commands: &mut Commands, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>, count: u32) {
     let body = meshes.add(Cuboid::new(1.9, 0.9, 4.0));
     let lamp = meshes.add(Cuboid::new(1.7, 0.18, 0.12));
     let paints = [(0.12, 0.13, 0.16), (0.22, 0.05, 0.05), (0.05, 0.12, 0.2), (0.3, 0.3, 0.32)].map(|(r, g, b)| {
@@ -282,7 +283,7 @@ pub fn spawn_civilians(commands: &mut Commands, meshes: &mut Assets<Mesh>, mater
     let head = glow(LinearRgba::rgb(1.0, 0.9, 0.7));
     let tail = glow(LinearRgba::rgb(1.0, 0.03, 0.01));
     let phone = crate::touch::enabled();
-    for i in 0..220i32 {
+    for i in 0..count as i32 {
         let route = 1 + (i as usize % 15);
         commands
             .spawn((
@@ -309,26 +310,26 @@ pub fn spawn_civilians(commands: &mut Commands, meshes: &mut Assets<Mesh>, mater
     }
 }
 
-/// The three marked trucks. The middle one is carrying contraband.
-pub fn spawn_convoy(commands: &mut Commands, assets: &AssetServer) {
-    for i in 0..3 {
+/// The marked convoy trucks, placed and flagged by the mission script.
+pub fn spawn_convoy(commands: &mut Commands, assets: &AssetServer, trucks: &[Truck]) {
+    for truck in trucks {
         let mut target = Target::new(Kind::Truck, 160.0, 40.0, 4.0);
-        target.illegal = i == 1;
-        let mut rail = Rail::new(0, 40.0 + i as f32 * 26.0, 8.0);
-        rail.weave = 1.0 + i as f32;
+        target.illegal = truck.illegal;
+        let mut rail = Rail::new(0, truck.distance, 8.0);
+        rail.weave = truck.weave;
         model(commands, assets, "cargo_carrier", Transform::default(), 0.55, (target, rail, Body::along(5.8, 1.0, 6.0)));
     }
 }
 
-/// Two cruisers bracket the convoy, and small drones walk the air lanes.
-pub fn spawn_escorts(commands: &mut Commands, assets: &AssetServer, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>) {
+/// Police cruisers on the avenue and convoy loop, plus lamp cars and the avenue traffic.
+pub fn spawn_escorts(commands: &mut Commands, assets: &AssetServer, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>, spawns: &Spawns) {
     // Cruisers working the avenue at street level, lightbars going.
-    for i in 0..8usize {
+    for i in 0..spawns.street_cruisers as usize {
         let rail = Rail::new(STREET_ROUTE + i % 4, (i / 4) as f32 * 130.0 + 5.0, 12.0);
         let target = Target::new(Kind::Police, 120.0, 40.0, 3.0);
         model(commands, assets, "police_spinner", Transform::default(), 1.1, (target, rail, spinner_body(1.1, 2.0)));
     }
-    for distance in [26.0, 106.0] {
+    for &distance in &spawns.convoy_cruisers {
         let rail = Rail::new(0, distance, 8.0);
         let target = Target::new(Kind::Police, 120.0, 40.0, 3.0);
         model(commands, assets, "police_spinner", Transform::default(), 0.9, (target, rail, spinner_body(0.9, 2.0)));
@@ -339,7 +340,7 @@ pub fn spawn_escorts(commands: &mut Commands, assets: &AssetServer, meshes: &mut
     let paint = materials.add(StandardMaterial { base_color: Color::srgb(0.2, 0.22, 0.26), metallic: 0.7, perceptual_roughness: 0.2, ..default() });
     let red = materials.add(StandardMaterial { emissive_exposure_weight: 1.0, emissive: LinearRgba::rgb(1.0, 0.03, 0.01) * 4500.0, ..default() });
     let phone = crate::touch::enabled();
-    for i in 0..40usize {
+    for i in 0..spawns.avenue_civilians as usize {
         let rail = Rail::new(STREET_ROUTE + i % 4, 30.0 + (i / 4) as f32 * 24.0, 11.0);
         commands
             .spawn((Mesh3d(body.clone()), MeshMaterial3d(paint.clone()), Transform::default(), Target::new(Kind::Civilian, 25.0, 0.0, 2.4), rail, Body::along(CAR_LENGTH, CAR_HALF_WIDTH, 1.0), MissionEntity))
@@ -357,7 +358,7 @@ pub fn spawn_escorts(commands: &mut Commands, assets: &AssetServer, meshes: &mut
         ..default()
     });
     let blue = materials.add(StandardMaterial { emissive_exposure_weight: 1.0, emissive: LinearRgba::rgb(0.05, 0.3, 1.0) * 9000.0, ..default() });
-    for i in 0..12 {
+    for i in 0..spawns.lamp_cars as usize {
         commands
             .spawn((
                 Mesh3d(body.clone()),
@@ -374,16 +375,17 @@ pub fn spawn_escorts(commands: &mut Commands, assets: &AssetServer, meshes: &mut
 
 pub const BARRICADE: Vec3 = vec3(0.0, 1.2, 40.0);
 
-pub fn spawn_barricade(commands: &mut Commands, assets: &AssetServer) {
+/// A line of cruisers centred on `BARRICADE`, eight metres apart, and patrols circling above.
+pub fn spawn_barricade(commands: &mut Commands, assets: &AssetServer, count: u32, patrols: u32) {
     let cruiser = || Target::new(Kind::Police, 180.0, 40.0, 3.4);
-    for i in 0..5 {
-        let x = -16.0 + i as f32 * 8.0;
-        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 + (i as f32 - 2.0) * 0.18);
-        let at = Transform::from_translation(BARRICADE + Vec3::X * x).with_rotation(turn);
+    let middle = (count as f32 - 1.0) / 2.0;
+    for i in 0..count {
+        let offset = i as f32 - middle;
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 + offset * 0.18);
+        let at = Transform::from_translation(BARRICADE + Vec3::X * offset * 8.0).with_rotation(turn);
         model(commands, assets, "police_spinner", at, 1.3, (cruiser(), spinner_body(1.3, 2.0).free()));
     }
-    // Two patrol cars circling above the block.
-    for i in 0..2 {
+    for i in 0..patrols {
         let rail = Rail::new(PATROL_ROUTE, i as f32 * 90.0, 14.0);
         model(commands, assets, "police_spinner", Transform::default(), 1.3, (cruiser(), rail, spinner_body(1.3, 2.0)));
     }
@@ -405,7 +407,7 @@ pub fn spawn_carrier(commands: &mut Commands, assets: &AssetServer) {
 }
 
 /// Stacks of contraband crates that can be shot apart.
-pub fn spawn_props(commands: &mut Commands, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>) {
+pub fn spawn_props(commands: &mut Commands, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>, count: u32) {
     let crate_mesh = meshes.add(Cuboid::from_length(1.8));
     let material = materials.add(StandardMaterial {
         base_color: Color::srgb(0.5, 0.33, 0.03),
@@ -414,7 +416,7 @@ pub fn spawn_props(commands: &mut Commands, meshes: &mut Assets<Mesh>, materials
         perceptual_roughness: 0.4,
         ..default()
     });
-    for i in 0..24i32 {
+    for i in 0..count as i32 {
         let side = if i % 2 == 0 { -15.0 } else { 15.0 };
         commands.spawn((
             Mesh3d(crate_mesh.clone()),

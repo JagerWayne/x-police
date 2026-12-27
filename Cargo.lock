@@ -6641,6 +6641,7 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "jni 0.22.5",
+ "serde",
  "serde_json",
  "ureq",
 ]

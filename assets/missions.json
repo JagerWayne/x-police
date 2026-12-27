@@ -1,0 +1,237 @@
+{
+  "missions": [
+    {
+      "title": "PATROL",
+      "briefing": {
+        "pc": "PATROL BRIEFING - HAVR-X\n\n1. Scan the three marked convoy trucks in the avenue canyon.\n2. Break the raider ambush on the police barricade.\n3. Stop the illegal cargo carrier before the red sector tunnel.\n\nHold F on a contact to scan it. IR missiles: hold fire to lock, release to launch.\nThe EMP stalls vehicles; two hits disable the carrier.\n\nPress ENTER to launch",
+        "touch": "PATROL BRIEFING - HAVR-X\n\n1. Scan the three marked convoy trucks in the avenue canyon.\n2. Break the raider ambush on the police barricade.\n3. Stop the illegal cargo carrier before the red sector tunnel.\n\nHold SCAN on a contact. IR missiles: hold FIRE to lock, lift to launch.\nThe EMP stalls vehicles; two hits disable the carrier.\n\nTAP TO LAUNCH"
+      },
+      "opening": {
+        "pc": "DISPATCH: Havr-X, three marked trucks in the canyon. Scan them (hold F).",
+        "touch": "DISPATCH: Havr-X, three marked trucks in the canyon. Scan them (hold SCAN)."
+      },
+      "complete": {
+        "pc": "MISSION COMPLETE\n\nSector 9 secured in {seconds} s\n\nENTER for the next sortie: {next}",
+        "touch": "MISSION COMPLETE\n\nSector 9 secured in {seconds} s\n\nTAP for the next sortie: {next}"
+      },
+      "failures": {
+        "player_dead": "HAVR-X DESTROYED",
+        "truck_lost": "A MARKED TRUCK WAS DESTROYED BEFORE CLEARANCE",
+        "overrun": "THE BARRICADE WAS OVERRUN",
+        "escaped": "THE CARRIER ESCAPED THROUGH THE SECTOR TUNNEL"
+      },
+      "escalation": {
+        "max_steps": 4,
+        "hostile_cap": 4,
+        "ally_cap": 4,
+        "raider_cap": 6,
+        "hostile_z": [-170.0, 190.0],
+        "hostile_text": "DISPATCH: Hostile reinforcements inbound on the sector grid.",
+        "ally_text": "DISPATCH: Friendly cruisers inbound on the air lane.",
+        "chatter_every": 7.0,
+        "chatter": [
+          "DISPATCH: All units, keep the lanes clear. Civilians on the avenue.",
+          "SECTOR: Traffic control has the tunnel under watch.",
+          "PATROL: Contact count rising in the north canyon. Hold formation.",
+          "DISPATCH: Medevac standing by at the barricade."
+        ]
+      },
+      "spawns": {
+        "civilians": 220,
+        "avenue_civilians": 40,
+        "street_cruisers": 8,
+        "convoy_cruisers": [26.0, 106.0],
+        "lamp_cars": 12,
+        "barricade": 5,
+        "barricade_patrols": 2,
+        "crates": 24
+      },
+      "trucks": [
+        { "distance": 40.0, "weave": 1.0 },
+        { "distance": 66.0, "weave": 2.0, "illegal": true },
+        { "distance": 92.0, "weave": 3.0 }
+      ],
+      "stages": [
+        {
+          "kind": "scan",
+          "weather": 0.7,
+          "trucks_needed": 3,
+          "objective": "OBJECTIVE {number}/{stages}\nScan marked trucks  {scanned}/{needed}"
+        },
+        {
+          "kind": "defend",
+          "weather": 1.0,
+          "waves": 2,
+          "per_wave": 3,
+          "hunters": 2,
+          "launch_z": [-170.0, 190.0],
+          "launch_text": "CONTACT: raider wave {wave} inbound on the barricade.",
+          "radio": "DISPATCH: Ambush! Raiders are hitting the ground barricade. Cover them.",
+          "objective": "OBJECTIVE {number}/{stages}\nDefend the barricade  {units} units\nRaiders left  {raiders}"
+        },
+        {
+          "kind": "chase",
+          "weather": 1.3,
+          "carrier_escorts": 2,
+          "radio": "DISPATCH: Illegal carrier running for the sector tunnel. Destroy it, or EMP it twice.",
+          "objective": "OBJECTIVE {number}/{stages}\nStop the carrier\nTunnel in {tunnel}m"
+        }
+      ]
+    },
+    {
+      "title": "SIDE CANYON",
+      "briefing": {
+        "pc": "SIDE CANYON BRIEFING - HAVR-X\n\n1. Scan the two marked trucks running the side canyon.\n2. Hold the barricade against three raider waves.\n3. Stop the carrier before it reaches the sector tunnel.\n\nHold F on a contact to scan it. Lock missiles with fire, release to launch.\nThe carrier runs with three escorts.\n\nPress ENTER to launch",
+        "touch": "SIDE CANYON BRIEFING - HAVR-X\n\n1. Scan the two marked trucks running the side canyon.\n2. Hold the barricade against three raider waves.\n3. Stop the carrier before it reaches the sector tunnel.\n\nHold SCAN on a contact. Lock missiles with FIRE, lift to launch.\nThe carrier runs with three escorts.\n\nTAP TO LAUNCH"
+      },
+      "opening": {
+        "pc": "DISPATCH: Havr-X, two marked trucks in the side canyon. Scan them (hold F).",
+        "touch": "DISPATCH: Havr-X, two marked trucks in the side canyon. Scan them (hold SCAN)."
+      },
+      "complete": {
+        "pc": "SIDE CANYON CLEARED\n\nSector 9 secured in {seconds} s\n\nENTER for the next sortie: {next}",
+        "touch": "SIDE CANYON CLEARED\n\nSector 9 secured in {seconds} s\n\nTAP for the next sortie: {next}"
+      },
+      "failures": {
+        "player_dead": "HAVR-X DESTROYED",
+        "truck_lost": "A MARKED TRUCK WAS DESTROYED BEFORE SCANNING",
+        "overrun": "THE BARRICADE WAS OVERRUN",
+        "escaped": "THE CARRIER REACHED THE SECTOR TUNNEL"
+      },
+      "escalation": {
+        "max_steps": 5,
+        "hostile_cap": 6,
+        "ally_cap": 4,
+        "raider_cap": 8,
+        "hostile_z": [190.0, -170.0],
+        "hostile_text": "DISPATCH: Heavy reinforcements dropping into the side canyon.",
+        "ally_text": "DISPATCH: Friendly cruisers take the air lane. Hold the barricade.",
+        "chatter_every": 6.0,
+        "chatter": [
+          "DISPATCH: Side canyon is narrow. Keep your angle clean.",
+          "SECTOR: Tunnel cameras show the carrier warming its drive.",
+          "PATROL: Raiders are stacking on the north wall. Watch the heavies.",
+          "DISPATCH: Medevac is two minutes out."
+        ]
+      },
+      "spawns": {
+        "civilians": 160,
+        "avenue_civilians": 30,
+        "street_cruisers": 6,
+        "convoy_cruisers": [60.0],
+        "lamp_cars": 8,
+        "barricade": 4,
+        "barricade_patrols": 3,
+        "crates": 24
+      },
+      "trucks": [
+        { "distance": 30.0, "weave": 2.0, "illegal": true },
+        { "distance": 80.0, "weave": 1.5 }
+      ],
+      "stages": [
+        {
+          "kind": "scan",
+          "weather": 0.8,
+          "trucks_needed": 2,
+          "objective": "OBJECTIVE {number}/{stages}\nScan side-canyon trucks  {scanned}/{needed}"
+        },
+        {
+          "kind": "defend",
+          "weather": 1.1,
+          "waves": 3,
+          "per_wave": 4,
+          "hunters": 3,
+          "launch_z": [190.0, -170.0],
+          "launch_text": "CONTACT: wave {wave} of three dropping on the barricade.",
+          "radio": "DISPATCH: Raiders are coming down the north wall. Hold the barricade.",
+          "objective": "OBJECTIVE {number}/{stages}\nHold the barricade  {units} units\nRaiders left  {raiders}"
+        },
+        {
+          "kind": "chase",
+          "weather": 1.3,
+          "carrier_escorts": 3,
+          "radio": "DISPATCH: Carrier is breaking out of the side canyon. EMP it twice or destroy it.",
+          "objective": "OBJECTIVE {number}/{stages}\nStop the carrier\nTunnel in {tunnel}m"
+        }
+      ]
+    },
+    {
+      "title": "NIGHT CARRIER",
+      "briefing": {
+        "pc": "NIGHT CARRIER BRIEFING - HAVR-X\n\n1. Scan all three marked trucks. The illegal one leads the convoy.\n2. Hold the barricade against two raider waves.\n3. Stop the carrier, which now runs with four escorts.\n\nHold F on a contact to scan it. Missiles: hold fire to lock, release to launch.\nThe EMP stalls vehicles; two hits disable the carrier.\n\nPress ENTER to launch",
+        "touch": "NIGHT CARRIER BRIEFING - HAVR-X\n\n1. Scan all three marked trucks. The illegal one leads the convoy.\n2. Hold the barricade against two raider waves.\n3. Stop the carrier, which now runs with four escorts.\n\nHold SCAN on a contact. Missiles: hold FIRE to lock, lift to launch.\nThe EMP stalls vehicles; two hits disable the carrier.\n\nTAP TO LAUNCH"
+      },
+      "opening": {
+        "pc": "DISPATCH: Night run. Three marked trucks in the canyon. Scan them (hold F).",
+        "touch": "DISPATCH: Night run. Three marked trucks in the canyon. Scan them (hold SCAN)."
+      },
+      "complete": {
+        "pc": "NIGHT RUN COMPLETE\n\nSector 9 secured in {seconds} s\n\nENTER for the next sortie: {next}",
+        "touch": "NIGHT RUN COMPLETE\n\nSector 9 secured in {seconds} s\n\nTAP for the next sortie: {next}"
+      },
+      "failures": {
+        "player_dead": "HAVR-X DESTROYED IN THE DARK",
+        "truck_lost": "A MARKED TRUCK WAS DESTROYED BEFORE CLEARANCE",
+        "overrun": "THE BARRICADE WAS OVERRUN IN THE DARK",
+        "escaped": "THE CARRIER ESCAPED THROUGH THE SECTOR TUNNEL"
+      },
+      "escalation": {
+        "max_steps": 4,
+        "hostile_cap": 4,
+        "ally_cap": 6,
+        "raider_cap": 6,
+        "hostile_z": [-170.0, 190.0],
+        "hostile_text": "DISPATCH: Hostile reinforcements inbound. Night sensors show them lighting up.",
+        "ally_text": "DISPATCH: Friendly cruisers inbound on the air lane. Lights on.",
+        "chatter_every": 7.0,
+        "chatter": [
+          "DISPATCH: Visibility is poor. Trust your scope, not your eyes.",
+          "SECTOR: Street lights are out past the barricade.",
+          "PATROL: Carrier running dark on thermal. Keep it in your sights.",
+          "DISPATCH: Medevac standing by at the barricade."
+        ]
+      },
+      "spawns": {
+        "civilians": 220,
+        "avenue_civilians": 40,
+        "street_cruisers": 8,
+        "convoy_cruisers": [26.0, 53.0, 106.0],
+        "lamp_cars": 12,
+        "barricade": 5,
+        "barricade_patrols": 2,
+        "crates": 24
+      },
+      "trucks": [
+        { "distance": 40.0, "weave": 1.0 },
+        { "distance": 66.0, "weave": 2.0 },
+        { "distance": 92.0, "weave": 3.0, "illegal": true }
+      ],
+      "stages": [
+        {
+          "kind": "scan",
+          "weather": 1.2,
+          "trucks_needed": 3,
+          "objective": "OBJECTIVE {number}/{stages}\nScan marked trucks  {scanned}/{needed}"
+        },
+        {
+          "kind": "defend",
+          "weather": 1.2,
+          "waves": 2,
+          "per_wave": 4,
+          "hunters": 3,
+          "launch_z": [-170.0, 190.0],
+          "launch_text": "CONTACT: heavy wave {wave} inbound on the barricade.",
+          "radio": "DISPATCH: Ambush in the dark. Raiders are hitting the ground barricade.",
+          "objective": "OBJECTIVE {number}/{stages}\nDefend the barricade  {units} units\nRaiders left  {raiders}"
+        },
+        {
+          "kind": "chase",
+          "weather": 1.4,
+          "carrier_escorts": 4,
+          "radio": "DISPATCH: Carrier is running dark for the sector tunnel. Destroy it, or EMP it twice.",
+          "objective": "OBJECTIVE {number}/{stages}\nStop the carrier\nTunnel in {tunnel}m"
+        }
+      ]
+    }
+  ]
+}

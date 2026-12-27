@@ -10,6 +10,7 @@ mod player;
 mod renderer;
 mod smoke;
 mod touch;
+mod tutorial;
 mod tuning;
 mod ui;
 mod update;
@@ -94,6 +95,7 @@ pub fn run() {
             smoke::SmokePlugin,
             photo::PhotoPlugin,
             touch::TouchPlugin,
+            tutorial::TutorialPlugin,
             update::UpdatePlugin,
         ))
         .add_systems(Update, (menu_flow, cursor_grab))
