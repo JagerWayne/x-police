@@ -557,6 +557,11 @@ pub struct Inertia {
 }
 
 impl Inertia {
+    /// (pitch, roll) of the sprung body; negative pitch is nose down.
+    pub fn tilt(&self) -> Vec2 {
+        self.tilt
+    }
+
     /// `local` is acceleration in the vehicle's frame: x right, y forward.
     pub fn step(&mut self, velocity: Vec3, heading: Quat, dt: f32) -> Quat {
         let accel = (velocity - self.last.unwrap_or(velocity)) / dt.max(1e-4);

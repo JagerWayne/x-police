@@ -579,6 +579,43 @@ fn generate(
         for x in [-21.2, 21.2] {
             marks.cuboid(vec3(x, 0.03, 0.0), vec3(0.3, 0.02, CITY_RADIUS * 2.0));
         }
+        // Every other street: edge lines between junctions, plus the cross streets' centre dashes.
+        let inside = |x: f32, z: f32| x.hypot(z) < CITY_RADIUS;
+        for k in -10..10 {
+            let z = street_z(k);
+            let mut x = -CITY_RADIUS;
+            while x < CITY_RADIUS {
+                if x.abs() > AVENUE + 2.0 && (-8..=8).all(|j| j == 0 || (x - street_x(j)).abs() > 8.0) && inside(x, z) {
+                    marks.cuboid(vec3(x, 0.03, z), vec3(3.0, 0.02, 0.25));
+                    for side in [-6.3, 6.3] {
+                        marks.cuboid(vec3(x, 0.03, z + side), vec3(5.0, 0.02, 0.2));
+                    }
+                }
+                x += 5.0;
+            }
+        }
+        for k in (-8..=8).filter(|&k| k != 0) {
+            let x = street_x(k);
+            // The nearer streets already have dashes.
+            if k.abs() > 6 {
+                let mut z = -CITY_RADIUS;
+                while z < CITY_RADIUS {
+                    if inside(x, z) {
+                        marks.cuboid(vec3(x, 0.03, z), vec3(0.25, 0.02, 3.0));
+                    }
+                    z += 8.0;
+                }
+            }
+            let mut z = -CITY_RADIUS;
+            while z < CITY_RADIUS {
+                if (-10..10).all(|j| (z - street_z(j)).abs() > 8.0) && inside(x, z) {
+                    for side in [-6.3, 6.3] {
+                        marks.cuboid(vec3(x + side, 0.03, z), vec3(0.2, 0.02, 5.0));
+                    }
+                }
+                z += 5.0;
+            }
+        }
         meshes.add(marks.build(false))
     };
     commands.spawn((
@@ -587,6 +624,22 @@ fn generate(
         Transform::default(),
         NotShadowCaster,
     ));
+
+    // Raised paving on every block, so the wet asphalt between them reads as road.
+    let paving = {
+        let mut pads = MeshBuilder::default();
+        for &bx in &columns {
+            let (near, far) = ((bx.abs() - 15.6).max(AVENUE), bx.abs() + 15.6);
+            for k in -9..9 {
+                let z = k as f32 * PITCH;
+                if vec2(bx, z).length() < CITY_RADIUS {
+                    pads.cuboid(vec3(bx.signum() * (near + far) / 2.0, 0.0, z), vec3(far - near, 0.03, 31.2));
+                }
+            }
+        }
+        meshes.add(pads.build(false))
+    };
+    commands.spawn((Mesh3d(paving), MeshMaterial3d(concrete.clone()), Transform::default(), NotShadowCaster));
 
     // Elevated road decks crossing the avenue, lit red underneath.
     for z in [street_z(-3), street_z(3)] {

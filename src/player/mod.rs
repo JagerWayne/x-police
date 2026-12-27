@@ -11,6 +11,7 @@ use bevy::{
 use crate::{
     Flight, GameState, MissionEntity,
     ai::Inertia,
+    audio::Sfx,
     combat::{Arsenal, fx::Boom},
     renderer::{COCKPIT_LAYER, MainCamera},
     tuning::{FlightMode, GameplayTuning, PlayerHit},
@@ -164,6 +165,7 @@ impl Plugin for PlayerPlugin {
             .add_systems(Update, fly.in_set(Flight::Simulate))
             .add_systems(Update, report_hits.after(crate::physics::collide).in_set(Flight::Simulate))
             .add_systems(Update, camera_rig.after(Flight::Simulate).before(Flight::Camera))
+            .add_systems(Update, wreck.before(camera_rig))
             .add_systems(Update, (feel_shots, body_motion).chain())
             .add_systems(Update, (dress_cockpit, fit_pods, swivel_pods, plumes, heat_glow));
     }
@@ -488,14 +490,21 @@ fn camera_rig(
         (&mut Visibility, &mut Transform),
         (With<CockpitRoot>, Without<MainCamera>, Without<Player>, Without<ShipModel>),
     >,
-    mut models: Query<&mut Visibility, (With<ShipModel>, Without<CockpitRoot>)>,
+    mut models: Query<(&mut Visibility, &Inertia), (With<ShipModel>, Without<CockpitRoot>)>,
 ) {
     let flying = matches!(state.get(), GameState::Playing | GameState::Paused);
     let in_cockpit = view.cockpit && flying;
     let (mut cockpit_visibility, mut cockpit_transform) = cockpit.into_inner();
     *cockpit_visibility = if in_cockpit { Visibility::Visible } else { Visibility::Hidden };
-    for mut model in &mut models {
-        *model = if in_cockpit { Visibility::Hidden } else { Visibility::Inherited };
+    // The hull's sprung tilt, so braking is felt from the seat too.
+    let mut tilt = Vec2::ZERO;
+    let dead = ship.single().is_ok_and(|(_, player)| player.hull <= 0.0);
+    for (mut model, body) in &mut models {
+        // A wreck's model is shown or hidden by `wreck`.
+        if !dead {
+            *model = if in_cockpit { Visibility::Hidden } else { Visibility::Inherited };
+        }
+        tilt = body.tilt();
     }
     let (mut camera, mut projection) = camera.into_inner();
     let smoothing = 1.0 - (-14.0 * time.delta_secs()).exp();
@@ -513,7 +522,9 @@ fn camera_rig(
     };
     let t = time.elapsed_secs() * 47.0;
     let wobble = vec3(t.sin() * 1.3, (t * 1.7).cos(), 0.0) * player.shake * player.shake * 0.05;
-    cockpit_transform.translation = wobble * 0.4 - Vec3::Y * 0.07;
+    // The head lurches into the dash under braking, and the dash dips with the nose.
+    cockpit_transform.translation = wobble * 0.4 + vec3(tilt.y * 0.2, tilt.x * 0.25 - 0.07, -tilt.x * 0.5);
+    cockpit_transform.rotation = Quat::from_euler(EulerRot::XYZ, tilt.x * 0.25, 0.0, tilt.y * 0.3);
     // Punch and recoil are rotation only and rebuilt each frame, so they never accumulate.
     let jolt = if *state.get() == GameState::Playing {
         punch_offset(punch.amount, time.elapsed_secs()) * Quat::from_rotation_x(recoil.kick * 0.012)
@@ -522,7 +533,7 @@ fn camera_rig(
     };
     if in_cockpit {
         camera.translation = ship.translation + ship.rotation * (vec3(0.0, 0.9, -1.0) + wobble);
-        camera.rotation = ship.rotation * jolt;
+        camera.rotation = ship.rotation * Quat::from_rotation_x(tilt.x * 0.4) * jolt;
     } else {
         let heading = Quat::from_euler(EulerRot::YXZ, player.yaw, player.pitch * 0.6, player.roll * 0.3);
         let mut eye = ship.translation + heading * vec3(0.0, 5.0, 15.0) + wobble;
@@ -535,6 +546,68 @@ fn camera_rig(
         let from = camera.translation;
         camera.translation = if from.distance(eye) > 40.0 { eye } else { from.lerp(eye, smoothing) };
         camera.rotation = heading * Quat::from_rotation_x(-0.12) * jolt;
+    }
+}
+
+/// Seconds a wreck burns before it blows apart, and before the result screen shows.
+pub const WRECK_TIME: f32 = 2.5;
+
+/// A shot-down ship tumbles, falls and explodes: on impact or after `WRECK_TIME`.
+fn wreck(
+    time: Res<Time>,
+    state: Res<State<GameState>>,
+    colliders: Res<Colliders>,
+    ship: Single<(&mut Transform, &mut Player)>,
+    mut models: Query<&mut Visibility, With<ShipModel>>,
+    mut booms: MessageWriter<Boom>,
+    mut sfx: MessageWriter<Sfx>,
+    lamps: Query<Entity, (With<SpotLight>, With<VolumetricLight>, With<ChildOf>)>,
+    mut commands: Commands,
+    // (seconds burning, seconds to the next puff); `None` once it has blown up.
+    mut burning: Local<Option<(f32, f32)>>,
+) {
+    let (mut transform, mut player) = ship.into_inner();
+    let dt = time.delta_secs().min(0.05);
+    // Armed while flying; failing with the hull intact leaves the ship alone.
+    if player.hull > 0.0 {
+        *burning = Some((0.0, 0.0));
+        return;
+    }
+    if *state.get() != GameState::GameOver {
+        return;
+    }
+    let Some((age, puff)) = burning.as_mut() else { return };
+    if *age == 0.0 {
+        booms.write(Boom::blast(transform.translation, 3.0));
+        sfx.write(Sfx::Explosion);
+        // Show the hull even if the pilot was in the cockpit.
+        for mut model in &mut models {
+            *model = Visibility::Inherited;
+        }
+    }
+    *age += dt;
+    *puff -= dt;
+    player.velocity += Vec3::NEG_Y * 18.0 * dt;
+    let mut position = transform.translation + player.velocity * dt;
+    let impact = colliders.slide(&mut position, &mut player.velocity, SHIP_RADIUS);
+    transform.translation = position;
+    transform.rotate_local(Quat::from_euler(EulerRot::XYZ, 1.6 * dt, 0.7 * dt, 3.5 * dt));
+    if *puff <= 0.0 {
+        *puff = 0.12;
+        booms.write(Boom::smoke(position));
+        booms.write(Boom::spark(position, true));
+    }
+    if impact > 4.0 || *age >= WRECK_TIME {
+        booms.write(Boom::blast(position, 9.0));
+        sfx.write(Sfx::Explosion);
+        // The headlight hangs off the ship, not the model.
+        for lamp in &lamps {
+            commands.entity(lamp).despawn();
+        }
+        for mut model in &mut models {
+            *model = Visibility::Hidden;
+        }
+        *burning = None;
     }
 }
 
@@ -797,5 +870,37 @@ mod tests {
         let mut p = Player::default();
         p.damage(130.0);
         assert_eq!((p.shield, p.hull), (0.0, 70.0));
+    }
+}
+
+#[cfg(test)]
+mod wreck_tests {
+    use super::*;
+    use bevy::state::app::StatesPlugin;
+    use std::time::Duration;
+
+    #[test]
+    fn a_shot_down_ship_falls_and_blows_up_once() {
+        let mut app = App::new();
+        app.add_plugins(StatesPlugin)
+            .init_state::<GameState>()
+            .init_resource::<Time>()
+            .init_resource::<Colliders>()
+            .add_message::<Boom>()
+            .add_message::<Sfx>()
+            .add_systems(Update, wreck);
+        let ship = app.world_mut().spawn((Player::default(), Transform::from_xyz(0.0, 60.0, 0.0))).id();
+        app.update();
+        app.world_mut().get_mut::<Player>(ship).unwrap().hull = 0.0;
+        app.world_mut().resource_mut::<NextState<GameState>>().set(GameState::GameOver);
+        let mut blasts = 0;
+        for _ in 0..80 {
+            app.world_mut().resource_mut::<Time>().advance_by(Duration::from_millis(50));
+            app.update();
+            let mut booms = app.world_mut().resource_mut::<Messages<Boom>>();
+            blasts += booms.drain().filter(|b| matches!(b, Boom::Blast { .. })).count();
+        }
+        assert_eq!(blasts, 2, "one on the killing hit, one when the wreck goes");
+        assert!(app.world().get::<Transform>(ship).unwrap().translation.y < 45.0);
     }
 }

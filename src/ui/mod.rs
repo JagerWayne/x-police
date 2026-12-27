@@ -480,8 +480,15 @@ fn banner(
     state: Res<State<GameState>>,
     mission: Res<Mission>,
     mut banner: Query<(&Label, &mut Text, &mut BackgroundColor, &mut TextColor)>,
+    ship: Query<&Player>,
+    time: Res<Time>,
+    mut over: Local<f32>,
 ) {
+    *over = if *state.get() == GameState::GameOver { *over + time.delta_secs() } else { 0.0 };
+    // Let the wreck animation play before the result covers it.
+    let burning = *over < crate::player::WRECK_TIME && ship.single().is_ok_and(|p| p.hull <= 0.0);
     let (message, color) = match state.get() {
+        GameState::GameOver if burning => (String::new(), RED),
         GameState::Menu => (
             "X - P O L I C E\nSector 9 airborne patrol\n\nPress ENTER (pad A)\n\nWASD thrust    SPACE/E climb    CTRL/Q dive    SHIFT dash\nMouse aim    LMB fire    F / RMB scan    1-4 weapons    C camera\nV flight mode (coupled / decoupled)    X flares    ESC pause    P photo mode    F1 graphics".to_string(),
             GREEN,
