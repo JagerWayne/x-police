@@ -41,11 +41,12 @@ impl Plugin for InstancingPlugin {
 
 pub type ClutterMaterial = ExtendedMaterial<StandardMaterial, ClutterTint>;
 
-// No data of its own: the shader tints each piece from its `MeshTag`. Declared bindless
-// like `WindowLights`, since a non-bindless extension turns bindless off for the material.
+// No data of its own: the shader tints each piece from its `MeshTag`. Bindless on desktop like
+// `WindowLights`; Android is plain, for the same mixed-layout reason (see renderer/mod.rs).
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone, Default)]
-#[data(50, Vec4, binding_array(101))]
-#[bindless(index_table(range(50..51), binding(100)))]
+#[cfg_attr(not(target_os = "android"), data(50, Vec4, binding_array(101)))]
+#[cfg_attr(target_os = "android", data(50, Vec4))]
+#[cfg_attr(not(target_os = "android"), bindless(index_table(range(50..51), binding(100))))]
 pub struct ClutterTint {}
 
 impl From<&ClutterTint> for Vec4 {

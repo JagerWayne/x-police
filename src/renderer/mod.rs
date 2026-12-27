@@ -49,7 +49,14 @@ pub struct GraphicsSettings {
     pub volumetrics: bool,
     pub vignette: bool,
     pub rain: bool,
+    /// Mirror camera size as a divisor of the window: 2 is half size.
+    pub reflection_divisor: u32,
+    /// Shadow maps for spotlights (searchlights, player lamp).
+    pub spot_shadows: bool,
 }
+
+/// Phone GPUs get the mobile preset as the default; desktop values are unchanged.
+pub const MOBILE: bool = cfg!(target_os = "android");
 
 impl Default for GraphicsSettings {
     fn default() -> Self {
@@ -62,9 +69,11 @@ impl Default for GraphicsSettings {
             shadows: false,
             ssao: false,
             reflections: true,
-            volumetrics: true,
+            volumetrics: !MOBILE,
             vignette: true,
             rain: true,
+            reflection_divisor: if MOBILE { 4 } else { 2 },
+            spot_shadows: !MOBILE,
         }
     }
 }
@@ -94,11 +103,14 @@ impl MaterialExtension for WetExtension {
 /// Building facades: the shared tinted facade with lit windows that switch on their own slots.
 pub type FacadeMaterial = ExtendedMaterial<StandardMaterial, WindowLights>;
 
-// No data of its own: the shader reads the global clock. Declared bindless because a
+// No data of its own: the shader reads the global clock. Declared bindless on desktop because a
 // non-bindless extension turns bindless off for the whole facade material and costs ~15 fps.
+// Android drops it: the base material may be non-bindless there while this one is bindless,
+// and the layout then mismatches the allocator. Without `bindless` the whole material is plain.
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone, Default)]
-#[data(50, Vec4, binding_array(101))]
-#[bindless(index_table(range(50..51), binding(100)))]
+#[cfg_attr(not(target_os = "android"), data(50, Vec4, binding_array(101)))]
+#[cfg_attr(target_os = "android", data(50, Vec4))]
+#[cfg_attr(not(target_os = "android"), bindless(index_table(range(50..51), binding(100))))]
 pub struct WindowLights {}
 
 impl From<&WindowLights> for Vec4 {
@@ -199,17 +211,17 @@ impl Plugin for RendererPlugin {
         })
         .add_systems(PreStartup, setup_cameras)
         .init_resource::<Strobes>()
-        .add_systems(Update, (resize_reflection, apply_settings, animate_materials, visor_stress))
+        .add_systems(Update, (resize_reflection, apply_settings, animate_materials, visor_stress, limit_spot_shadows))
         .add_systems(Update, (weather::ease_weather, weather::apply_fog))
         .add_systems(Update, (boost_model_glow, pulse_strobes).chain())
         .add_systems(PostUpdate, sync_mirror.before(TransformSystems::Propagate));
     }
 }
 
-fn reflection_size(window: Option<&Window>) -> Option<UVec2> {
+fn reflection_size(window: Option<&Window>, divisor: u32) -> Option<UVec2> {
     let size = window.map(|w| uvec2(w.physical_width(), w.physical_height()))?;
     // A minimized window reports zero; keep the old target instead.
-    (size.x > 1 && size.y > 1).then(|| size / 2)
+    (size.x > 1 && size.y > 1).then(|| (size / divisor).max(UVec2::ONE))
 }
 
 fn new_target(images: &mut Assets<Image>, size: UVec2) -> Handle<Image> {
@@ -330,12 +342,13 @@ fn sync_mirror(
 
 fn resize_reflection(
     windows: Query<&Window, With<PrimaryWindow>>,
+    settings: Res<GraphicsSettings>,
     mut reflection: ResMut<Reflection>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<WetMaterial>>,
     mut target: Single<&mut RenderTarget, With<MirrorCamera>>,
 ) {
-    let Some(size) = reflection_size(windows.single().ok()) else { return };
+    let Some(size) = reflection_size(windows.single().ok(), settings.reflection_divisor) else { return };
     if images.get(&reflection.0).is_none_or(|i| i.size() == size) {
         return;
     }
@@ -387,6 +400,17 @@ fn apply_settings(
         } else {
             commands.entity(sun).remove::<VolumetricLight>();
         }
+    }
+}
+
+/// Spotlights are spawned by world and player code, so each new one is cleared as it appears.
+/// Only turns shadows off, so desktop keeps whatever each light was spawned with.
+fn limit_spot_shadows(settings: Res<GraphicsSettings>, mut spots: Query<&mut SpotLight, Added<SpotLight>>) {
+    if settings.spot_shadows {
+        return;
+    }
+    for mut spot in &mut spots {
+        spot.shadow_maps_enabled = false;
     }
 }
 
@@ -505,6 +529,15 @@ pub fn rain_node(rain: &Rain) -> impl Bundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_preset_matches_platform() {
+        let s = GraphicsSettings::default();
+        assert!(!s.shadows && !s.ssao);
+        assert_eq!(s.volumetrics, !MOBILE);
+        assert_eq!(s.spot_shadows, !MOBILE);
+        assert_eq!(s.reflection_divisor, if MOBILE { 4 } else { 2 });
+    }
 
     #[test]
     fn aberration_only_flares_briefly_when_low() {

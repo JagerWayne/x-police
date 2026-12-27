@@ -1,0 +1,54 @@
+plugins {
+    alias(libs.plugins.android.application)
+}
+
+// Version comes from the Rust crate so the APK and the game never disagree.
+def cargoToml = file("../../Cargo.toml").text
+def cargoVersion = (cargoToml =~ /(?m)^version\s*=\s*"([^"]+)"/)[0][1]
+
+android {
+    namespace 'io.github.jagerwayne.xpolice'
+    // Platform 34 is not installed in this SDK; 35 is the newest one present.
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+    ndkVersion '28.2.13676358'
+
+    defaultConfig {
+        applicationId "io.github.jagerwayne.xpolice"
+        minSdk 31
+        targetSdk 33
+        versionCode 1
+        versionName cargoVersion
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    buildFeatures {
+        prefab true
+    }
+    packaging {
+        // Extract the .so at install so it is never loaded straight from the APK.
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+    sourceSets {
+        main {
+            assets.srcDirs += files('../../assets')
+        }
+    }
+}
+
+dependencies {
+    implementation libs.appcompat
+    implementation libs.games.activity
+}

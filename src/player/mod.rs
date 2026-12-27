@@ -293,7 +293,7 @@ fn spawn_ship(
         });
 }
 
-fn read_controls(
+pub fn read_controls(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
