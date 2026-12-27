@@ -41,7 +41,7 @@ struct Available {
 }
 
 #[derive(Component)]
-struct UpdateBanner;
+pub struct UpdateBanner;
 
 pub struct UpdatePlugin;
 

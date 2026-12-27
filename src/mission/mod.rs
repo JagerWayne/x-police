@@ -146,7 +146,8 @@ fn run(
     mut sfx: MessageWriter<Sfx>,
 ) {
     if mission.elapsed == 0.0 && time.delta_secs() > 0.0 {
-        radio.write(Radio("DISPATCH: Havr-X, three marked trucks in the canyon. Scan them (hold F).".into()));
+        let how = if crate::touch::enabled() { "hold SCAN" } else { "hold F" };
+        radio.write(Radio(format!("DISPATCH: Havr-X, three marked trucks in the canyon. Scan them ({how}).")));
     }
     mission.elapsed += time.delta_secs();
     mission.pause = (mission.pause - time.delta_secs()).max(0.0);

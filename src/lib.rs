@@ -61,7 +61,7 @@ pub fn run() {
                         // Smoke runs measure the real frame rate, so they are not capped to the monitor.
                         present_mode: if std::env::var_os("XP_SMOKE").is_some() { PresentMode::AutoNoVsync } else { PresentMode::AutoVsync },
                         title: "X-Police".into(),
-                        resolution: WindowResolution::new(1600, 900),
+                        resolution: if std::env::var_os("XP_TOUCH").is_some() { WindowResolution::new(1000, 450) } else { WindowResolution::new(1600, 900) },
                         // Phones are landscape and fullscreen, as in Bevy's mobile example.
                         mode: if cfg!(target_os = "android") { WindowMode::BorderlessFullscreen(MonitorSelection::Primary) } else { WindowMode::Windowed },
                         ..default()

@@ -170,6 +170,10 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
             ..default()
         }
     };
+    // The phone HUD drops what the touch buttons or the radar already show, and moves the bottom
+    // readouts to the middle, clear of both thumbs.
+    let phone = crate::touch::enabled();
+    let desktop_only = if phone { Display::None } else { Display::Flex };
     commands.spawn((HudRoot, full(), Visibility::Hidden)).with_children(|hud| {
         // Top-left: title, then the compact target, objective and radio feed.
         hud.spawn(Node {
@@ -182,7 +186,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
             ..default()
         })
         .with_children(|column| {
-            column.spawn(Node { column_gap: px(12), ..default() }).with_children(|title| {
+            column.spawn(Node { column_gap: px(12), display: desktop_only, ..default() }).with_children(|title| {
                 title.spawn((Node { width: px(3), height: px(46), ..default() }, BackgroundColor(ACCENT)));
                 title.spawn(Node { flex_direction: FlexDirection::Column, ..default() }).with_children(|stack| {
                     stack.spawn(plain("X-POLICE", 28.0, WHITE_TXT, Node::default()));
@@ -231,7 +235,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
             "INTEGRITY",
             10.0,
             DIM_TXT,
-            Node { position_type: PositionType::Absolute, right: px(34), top: px(118), ..default() },
+            Node { position_type: PositionType::Absolute, right: px(34), top: px(118), display: desktop_only, ..default() },
         ));
 
         // Brackets left (altitude) and right (speed), each with ticks, labels and a pointer.
@@ -242,6 +246,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
                 margin: UiRect::top(px(-130)),
                 width: px(130),
                 height: px(260),
+                display: desktop_only,
                 ..default()
             };
             if right {
@@ -266,14 +271,14 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
         // Bottom-left: compact 1-4 weapon selector, then the active weapon and ammo lines.
         hud.spawn(Node {
             position_type: PositionType::Absolute,
-            left: px(28),
-            bottom: px(22),
+            left: if phone { percent(27) } else { px(28) },
+            bottom: px(if phone { 10.0 } else { 22.0 }),
             flex_direction: FlexDirection::Column,
             row_gap: px(4),
             ..default()
         })
         .with_children(|column| {
-            column.spawn(text(Label::Selector, 11.0, GREEN, Node::default()));
+            column.spawn(text(Label::Selector, 11.0, GREEN, Node { display: desktop_only, ..default() }));
             column.spawn(text(Label::Weapons, 16.0, GREEN, Node::default()));
             column.spawn(text(Label::Ammo, 13.0, GREEN, Node::default()));
         });
@@ -281,8 +286,8 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
         // Bottom-right: altitude and threat readouts.
         hud.spawn(Node {
             position_type: PositionType::Absolute,
-            right: px(28),
-            bottom: px(22),
+            right: if phone { percent(38) } else { px(28) },
+            bottom: px(if phone { 10.0 } else { 22.0 }),
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::End,
             row_gap: px(2),
@@ -291,7 +296,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, rain: Res<Ra
         .with_children(|column| {
             column.spawn(plain("ALTITUDE:", 13.0, DIM_TXT, Node::default()));
             column.spawn(text(Label::Altitude, 34.0, GREEN, Node::default()));
-            column.spawn(text(Label::Speed, 12.0, GREEN, Node::default()));
+            column.spawn(text(Label::Speed, 12.0, GREEN, Node { display: desktop_only, ..default() }));
             column.spawn(text(Label::Flight, 12.0, GREEN, Node { margin: UiRect::top(px(6)), ..default() }));
             column.spawn(text(Label::Flares, 12.0, GREEN, Node::default()));
             column.spawn(plain("THREAT:", 13.0, DIM_TXT, Node { margin: UiRect::top(px(10)), ..default() }));
@@ -487,8 +492,23 @@ fn banner(
     *over = if *state.get() == GameState::GameOver { *over + time.delta_secs() } else { 0.0 };
     // Let the wreck animation play before the result covers it.
     let burning = *over < crate::player::WRECK_TIME && ship.single().is_ok_and(|p| p.hull <= 0.0);
+    let phone = crate::touch::enabled();
     let (message, color) = match state.get() {
         GameState::GameOver if burning => (String::new(), RED),
+        GameState::Menu if phone => (
+            "X - P O L I C E\nSector 9 airborne patrol\n\nTAP TO START\n\nLeft thumb: move      Drag on the right: aim\nFIRE and SCAN: hold      UP / DOWN: climb and dive".to_string(),
+            GREEN,
+        ),
+        GameState::Briefing if phone => (
+            "PATROL BRIEFING - HAVR-X\n\n1. Scan the three marked convoy trucks in the avenue canyon.\n2. Break the raider ambush on the police barricade.\n3. Stop the illegal cargo carrier before the red sector tunnel.\n\nHold SCAN on a contact. IR missiles: hold FIRE to lock, lift to launch.\nThe EMP stalls vehicles; two hits disable the carrier.\n\nTAP TO LAUNCH".to_string(),
+            GREEN,
+        ),
+        GameState::Paused if phone => ("PAUSED".to_string(), GREEN),
+        GameState::MissionComplete if phone => (
+            format!("MISSION COMPLETE\n\nSector 9 secured in {:.0} s\n\nTAP to fly again", mission.elapsed),
+            GREEN,
+        ),
+        GameState::GameOver if phone => (format!("PATROL FAILED\n\n{}\n\nTAP to retry", mission.failure), RED),
         GameState::Menu => (
             "X - P O L I C E\nSector 9 airborne patrol\n\nPress ENTER (pad A)\n\nWASD thrust    SPACE/E climb    CTRL/Q dive    SHIFT dash\nMouse aim    LMB fire    F / RMB scan    1-4 weapons    C camera\nV flight mode (coupled / decoupled)    X flares    ESC pause    P photo mode    F1 graphics".to_string(),
             GREEN,
@@ -544,10 +564,11 @@ fn texts(
     mut labels: Query<(&Label, &mut Text, &mut TextColor)>,
 ) {
     let Ok((ship, player)) = ship.single() else { return };
+    let key = if crate::touch::enabled() { "" } else { " [X]" };
     let flares = if counter.flare_cooldown > 0.0 {
-        format!("FLARES [X] {:.1}s", counter.flare_cooldown)
+        format!("FLARES{key} {:.1}s", counter.flare_cooldown)
     } else {
-        "FLARES [X] READY".into()
+        format!("FLARES{key} READY")
     };
     // Inbound missiles outrank a raider's lock, and the warning blinks to be noticed.
     let (warning, warning_color) = if counter.inbound {
@@ -1005,6 +1026,7 @@ fn damage_arcs(
 /// Screen-space reticle, lock boxes and lead indicator.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn markers(
+    scale: Res<UiScale>,
     camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
     ship: Query<(&Transform, &Player)>,
     arsenal: Res<Arsenal>,
@@ -1016,7 +1038,7 @@ fn markers(
 ) {
     let Ok((ship, player)) = ship.single() else { return };
     let (camera, eye) = *camera;
-    let project = |at: Vec3| camera.world_to_viewport(eye, at).ok();
+    let project = |at: Vec3| camera.world_to_viewport(eye, at).ok().map(|p| p / scale.0);
     // Same aim point the guns use, so the reticle and the bolts agree.
     let focus = arsenal
         .focus
